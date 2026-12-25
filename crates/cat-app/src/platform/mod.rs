@@ -4,6 +4,8 @@ pub mod hyprland;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub mod win_mac;
 
+mod mouse;
+
 use std::path::PathBuf;
 
 use crate::config::AppConfig;

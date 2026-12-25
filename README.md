@@ -1,20 +1,38 @@
 # cat-cursor
 
-跨平台 Rust 透明悬浮层互动猫咪光标桌面应用（Linux Hyprland / macOS / Windows）。
+猫咪会跟着桌面光标走动，在你点击时伸爪拍向光标。支持 Linux Hyprland、macOS 和 Windows。透明置顶窗口保留系统光标，点击、拖动和滚轮操作继续交给原应用。
 
-灵感参考 [cat-cursor-xi.vercel.app](https://cat-cursor-xi.vercel.app/)，采用纯 Rust 三层 Workspace 架构，结合实时 3D 投影骨骼与 `tiny-skia` 2× 矢量贴纸渲染，实现 60 FPS 全屏透明置顶、100% 鼠标穿透的丝滑桌面猫伴侣。
+动作和交互参考 [Cat Cursor](https://cat-cursor-xi.vercel.app/) 的 [16 个动画片段](https://cat-cursor-xi.vercel.app/#sheet)。内置皮肤使用 22° 俯角投影，按移动速度调整步幅、头部朝向和尾巴摆动。转身时四肢、耳朵和眼睛会随视角互相遮挡。
 
-## 核心特性
+## 鼠标操作
 
-- **实时 3D 骨骼矢量贴纸猫**：22° 俯角正交投影、360° 连续平滑转向与压弯侧倾、2 骨 IK 四肢步态、12 节惯性摆动尾巴、均匀 `#F6F6F3` 贴纸白边与地面软影。
-- **丰富多变的交互动作**：
-  - 移动追随：平滑弹簧物理（默认锚点偏移 `(+30, +30)`），按速度自动切换**碎步行走**与**腾跃奔跑**。
-  - 鼠标点击：左键拍左爪、右键拍右爪、中键双爪起跳，伴随柔和地面涟漪。
-  - 滚轮滚动：团成毛球按滚轮方向连续翻滚。
-  - 双档摇晃检测：**轻柔摇晃**触发开心 360° 咕噜转圈 + 飘升粉红爱心；**剧烈甩动**触发腾空旋转翻肚皮 + 晕眩螺旋眼 + 绕圈金星。
-  - 静止休息：自动依次进入**端坐 → 趴下入睡（飘浮 zZZ）**，移动鼠标立刻伸懒腰惊醒。
-- **6 套内置皮肤实时热切 + 外部皮肤支持**：托盘菜单一键无重启切换 **小黑猫（默认）**、**橘猫条纹**、**奶牛猫**、**三花猫**、**暹罗猫**、**白团子（异瞳）**，托盘图标同步变色；也支持在 `config.toml` 配置外部 PNG 精灵图 + TOML/JSON 帧配置。
-- **三档定位圆点模式**：默认「关闭」（避免与系统光标重叠），支持托盘随时切换为「智能淡入」（小猫落后超过 72px 或转圈时柔和淡入三层同心灰环）或「常驻高对比度白芯黑边圆点」。
+| 操作 | 猫咪的反应 |
+| --- | --- |
+| 左键 | 抬左爪拍向光标 |
+| 右键或 Ctrl＋左键 | 抬右爪，60 毫秒内重复的右击只触发一次 |
+| 中键（按下滚轮） | 跳起后双爪一起拍下，涟漪更大 |
+| 前进、后退等侧键 | 不触发拍爪 |
+| 按住左键拖动超过 10 个逻辑像素 | 伸爪抓住目标，松开后恢复跟随 |
+| 纵向或横向滚动 | 沿位移较大的轴翻滚，滚快时加速，反向时换向，停下后回正 |
+| Ctrl＋滚轮 | 不触发翻滚，保留原应用的缩放操作 |
+| 小幅来回摇动 | 开心转圈，冒出金色爱心 |
+| 快速大幅甩动 | 腾空翻倒，出现螺旋眼和绕头的星星 |
+
+按下鼠标就开始蓄力，松开不会中断拍击。以 60 FPS 下静止单击为例，左右键在第 11 帧落爪，中键在第 13 帧落爪。涟漪从落爪时开始扩散。连点时动作会加速衔接，远距离跳转后点击则会先追上光标。
+
+默认静止约 1 秒后坐下，2.2 秒时开始趴下，约 3.7 秒时睡着。轻移光标会伸懒腰醒来，大幅移动会直接跃起追赶。
+
+桌面版把网页里抓毛线球或拖动页面物件的动作映射到左键拖动。托盘的「预览动画」可以播放「加载中」和「喵叫（无声）」，无需接管键盘快捷键或音量键。
+
+## 外观与设置
+
+- 从托盘「切换皮肤」中选择小黑猫（默认）、橘猫、奶牛猫、三花猫、暹罗猫、白团子或缅因猫（少爷）。要在启动时显示银灰虎斑缅因猫，在 `[skin]` 下设置 `preset = "maine_coon"`。
+- 从「桌宠大小」选择 35% 到 300% 的 10 个档位，立即生效。需要其他比例时可以在 `[cat]` 下设置 `scale = 0.85` 等自定义值，并选择「重载配置与外部皮肤」。
+- 大小保存到当前配置文件。未指定 `--config` 时优先读取工作目录中的 `config.toml`，其次读取用户配置。首次调整大小且没有配置时，在 macOS 和 Linux 创建 `~/.config/cat-cursor/config.toml`，在 Windows 创建 `%APPDATA%/cat-cursor/config.toml`。配置不可写时，本次调整仅在当前进程生效。
+- 猫咪靠近屏幕边缘时会向内调整，通常保留 8 个逻辑像素的空隙。光标、定位点和涟漪仍在实际点击位置。macOS 会跟随光标切换显示器，按各屏的可见工作区避开菜单栏和 Dock。
+- 可以在 `config.toml` 中指定外部 PNG 精灵图和 TOML/JSON 帧配置。旧图集缺少 `stretch`、`loading` 或 `meow` 时会回退到 `idle`。
+- `cat.offset_x` 和 `cat.offset_y` 默认都是 0，前爪以光标为目标。旧配置里的偏移仍会叠加到目标上。要按新默认值对准光标，请移除旧偏移或将两项改为 0。
+- 定位圆点默认关闭。智能模式会在落爪目标偏差超过 70 个逻辑像素时淡入定位环，转圈和翻倒时阈值为 16。常驻模式显示白芯黑边圆点。
 
 ## 目录结构
 
@@ -23,18 +41,19 @@ cat-cursor/
 ├── Cargo.toml                  # Workspace 根配置 (Rust 2024 edition)
 ├── config.example.toml         # 完整示例配置
 └── crates/
-    ├── cat-core/               # 100% 跨平台：360° 弹簧物理、13 态状态机、双摇晃检测、精灵帧调度
-    ├── cat-render/             # 100% 跨平台：wgpu 透明渲染 + tiny-skia 3D 骨骼贴纸猫 + SDF 圆点/涟漪
-    └── cat-app/                # 平台壳：Hyprland (layer-shell + IPC + evdev)、Windows/macOS (winit)、托盘与配置
+    ├── cat-core/               # 光标跟随、16 种动作、按键队列、摇晃检测与精灵帧调度
+    ├── cat-render/             # 3D 骨骼姿态、表面与贴纸绘制、wgpu 透明合成
+    └── cat-app/                # 平台输入、透明窗口、托盘与配置
 ```
 
 ## 快速开始
 
-从 [Releases](../../releases) 下载对应平台的压缩包解压运行，或本地源码编译：
+从 [Releases](../../releases) 下载对应平台的压缩包解压运行，也可用以下命令在本地编译运行。
 
 ```sh
 cargo test --workspace
 cargo build --release
+./target/release/cat-cursor
 
 # 可选：自定义配置
 cp config.example.toml config.toml
@@ -43,9 +62,9 @@ cp config.example.toml config.toml
 
 ### 各平台实现说明
 
-- **Linux (Hyprland)**：`smithay-client-toolkit` (`wlr-layer-shell`, `Layer::Overlay`, `exclusive_zone(-1)`) + 空 `wl_region` 鼠标穿透；直连 `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock` 查询 `cursorpos` 与 `j/monitors` 多屏偏移；后台 `evdev` 监听全局按键/滚轮（无 `/dev/input` 权限时优雅降级并提示加入 `input` 组）；纯 Rust `ksni` D-Bus 托盘。
-- **macOS**：`winit` 透明无边框置顶窗口（`ActivationPolicy::Accessory` 无 Dock 图标）+ `NSWindowCollectionBehavior`（`CanJoinAllSpaces | FullScreenAuxiliary`）跨桌面与全屏置顶 + AppKit 全局光标/点击/滚轮监听。
-- **Windows**：`winit` 透明无边框置顶窗口 + `WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT` 隐藏任务栏与 Alt-Tab 穿透 + `rdev` / `GetCursorPos` 全局输入监听。
+- **Linux (Hyprland)** 通过 layer-shell 创建鼠标穿透的悬浮层，使用 Hyprland IPC 查询光标位置。点击与滚轮需要相应的 evdev 设备读取权限。使用独立键盘时，只在左键按下或滚动时查询 Ctrl 状态。无法读取指针设备时，仅跟随光标移动。
+- **macOS** 使用 AppKit 的全局鼠标监听器和无边框窗口，支持跨桌面和全屏显示。
+- **Windows** 通过 winit 创建置顶穿透窗口，使用 rdev 接收鼠标事件，以 GetCursorPos 补齐光标位置。
 
 ## License
 

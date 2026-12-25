@@ -16,6 +16,8 @@ raw-window-handle.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+toml_edit = "0.22"
+tempfile = "3"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
@@ -31,10 +33,13 @@ winit.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rdev = "0.5"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSColor", "NSEvent", "NSResponder", "NSScreen", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSGeometry"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGEvent", "CGEventTypes"] }

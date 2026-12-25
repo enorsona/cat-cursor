@@ -17,6 +17,9 @@ use winit::{
 use crate::config::AppConfig;
 use crate::tray::{TrayCommand, TrayController};
 
+#[cfg(target_os = "macos")]
+mod macos_display;
+
 struct WinMacApp {
     config: AppConfig,
     config_path: Option<PathBuf>,
@@ -28,7 +31,10 @@ struct WinMacApp {
     window: Option<Arc<Window>>,
     renderer: Option<CatRenderer<'static>>,
     tray: Option<TrayController>,
+    #[cfg(target_os = "windows")]
     window_origin_logical: (f32, f32),
+    #[cfg(target_os = "macos")]
+    active_display: Option<macos_display::Display>,
     scale_factor: f32,
     last_tick: Instant,
 
@@ -54,7 +60,10 @@ impl WinMacApp {
             window: None,
             renderer: None,
             tray: None,
+            #[cfg(target_os = "windows")]
             window_origin_logical: (0.0, 0.0),
+            #[cfg(target_os = "macos")]
+            active_display: None,
             scale_factor: 1.0,
             last_tick: Instant::now(),
             #[cfg(target_os = "macos")]
@@ -63,9 +72,11 @@ impl WinMacApp {
     }
 
     fn reload_config(&mut self) {
-        let (reloaded, _) = AppConfig::load(self.config_path.as_deref());
+        let (reloaded, path) = AppConfig::load(self.config_path.as_deref());
+        self.config_path = path;
         self.config = reloaded;
         self.world.params = self.config.to_physics_params();
+        self.world.set_scale(self.world.params.cat_scale);
         self.world.show_cat = self.config.display.show_cat;
         self.world.dot_mode = self.config.resolved_dot_mode();
         self.world.coat = self.config.resolved_coat();
@@ -77,24 +88,62 @@ impl WinMacApp {
         if let Some(tray) = self.tray.as_ref() {
             tray.set_active_coat(self.world.coat);
             tray.set_active_dot_mode(self.world.dot_mode);
+            tray.set_active_scale(self.world.params.cat_scale);
         }
     }
 
-    fn poll_platform_cursor(&mut self) {
-        #[cfg(target_os = "macos")]
-        if let Some((gx, gy)) = macos_native::query_cursor_top_left_logical() {
-            self.world.push_input(GlobalInput::PointerMove {
-                x: gx - self.window_origin_logical.0,
-                y: gy - self.window_origin_logical.1,
-            });
+    fn poll_platform_input(&mut self) {
+        // Deliver the event's own position before its button state, even
+        // when a click and the crossing land in the same redraw interval.
+        while let Ok(input) = self.input_rx.try_recv() {
+            match input {
+                GlobalInput::PointerMove { x, y } => self.pointer_moved(x, y),
+                other => self.world.push_input(other),
+            }
         }
-
+        #[cfg(target_os = "macos")]
+        let pos = macos_native::query_cursor_top_left_logical();
         #[cfg(target_os = "windows")]
-        if let Some((px, py)) = windows_native::query_cursor_physical() {
-            let lx = px as f32 / self.scale_factor - self.window_origin_logical.0;
-            let ly = py as f32 / self.scale_factor - self.window_origin_logical.1;
-            self.world
-                .push_input(GlobalInput::PointerMove { x: lx, y: ly });
+        let pos = windows_native::query_cursor_physical();
+        if let Some((x, y)) = pos {
+            self.pointer_moved(x, y);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn pointer_moved(&mut self, x: f32, y: f32) {
+        self.world.push_input(GlobalInput::PointerMove {
+            x: x / self.scale_factor - self.window_origin_logical.0,
+            y: y / self.scale_factor - self.window_origin_logical.1,
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pointer_moved(&mut self, x: f32, y: f32) {
+        let Some(hit) = macos_display::at(x, y) else {
+            return;
+        };
+        let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
+            return;
+        };
+        let display = hit.display;
+        let (x, y) = hit.local;
+        // A single transparent window and Metal surface follow the active
+        // screen. Avoid a virtual desktop texture spanning different DPIs.
+        macos_native::fit_overlay(window, display.frame);
+        self.scale_factor = display.scale;
+        let (width, height) = display.pixel_size();
+        renderer.resize(width, height, display.scale);
+        let (left, top, w, h) = hit.safe_area;
+        renderer.set_safe_area(left, top, w, h);
+
+        if self.active_display != Some(display) {
+            self.active_display = Some(display);
+            let (w, h) = renderer.viewport_logical();
+            self.world.switch_screen(w, h, x, y);
+            renderer.reset_motion();
+        } else {
+            self.world.push_input(GlobalInput::PointerMove { x, y });
         }
     }
 }
@@ -110,7 +159,11 @@ impl ApplicationHandler for WinMacApp {
             .or_else(|| event_loop.available_monitors().next());
         let (pos, size, _scale) = match monitor {
             Some(m) => (m.position(), m.size(), m.scale_factor() as f32),
-            None => (PhysicalPosition::new(0, 0), PhysicalSize::new(1920, 1080), 1.0),
+            None => (
+                PhysicalPosition::new(0, 0),
+                PhysicalSize::new(1920, 1080),
+                1.0,
+            ),
         };
 
         #[allow(unused_mut)]
@@ -144,14 +197,15 @@ impl ApplicationHandler for WinMacApp {
         }
 
         self.scale_factor = window.scale_factor() as f32;
-        let inner_pos = window.inner_position().unwrap_or(pos);
-        self.window_origin_logical = (
-            inner_pos.x as f32 / self.scale_factor,
-            inner_pos.y as f32 / self.scale_factor,
-        );
-
         #[cfg(target_os = "windows")]
-        windows_native::configure_overlay_window(&window);
+        {
+            let inner_pos = window.inner_position().unwrap_or(pos);
+            self.window_origin_logical = (
+                inner_pos.x as f32 / self.scale_factor,
+                inner_pos.y as f32 / self.scale_factor,
+            );
+            windows_native::configure_overlay_window(&window);
+        }
 
         #[cfg(target_os = "macos")]
         {
@@ -162,11 +216,7 @@ impl ApplicationHandler for WinMacApp {
         }
 
         #[cfg(target_os = "windows")]
-        windows_native::spawn_rdev_listener(
-            self.input_tx.clone(),
-            self.scale_factor,
-            self.window_origin_logical,
-        );
+        windows_native::spawn_rdev_listener(self.input_tx.clone());
 
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = match instance.create_surface(Arc::clone(&window)) {
@@ -197,7 +247,11 @@ impl ApplicationHandler for WinMacApp {
             }
         }
 
-        self.tray = Some(TrayController::try_new(self.world.coat, self.world.dot_mode));
+        self.tray = Some(TrayController::try_new(
+            self.world.coat,
+            self.world.dot_mode,
+            self.world.params.cat_scale,
+        ));
         self.window = Some(window);
         self.last_tick = Instant::now();
         info!(
@@ -211,25 +265,43 @@ impl ApplicationHandler for WinMacApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            // AppKit delivers pending geometry events after setFrame. On macOS
+            // the current NSScreen geometry is applied together at redraw.
+            #[cfg(target_os = "windows")]
             WindowEvent::Moved(new_pos) => {
                 self.window_origin_logical = (
                     new_pos.x as f32 / self.scale_factor,
                     new_pos.y as f32 / self.scale_factor,
                 );
             }
+            #[cfg(target_os = "windows")]
             WindowEvent::Resized(new_size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(new_size.width, new_size.height, self.scale_factor);
                 }
             }
+            #[cfg(target_os = "windows")]
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale_factor = scale_factor as f32;
-                if let (Some(win), Some(renderer)) = (self.window.as_ref(), self.renderer.as_mut()) {
+                if let (Some(win), Some(renderer)) = (self.window.as_ref(), self.renderer.as_mut())
+                {
+                    if let Ok(pos) = win.inner_position() {
+                        self.window_origin_logical = (
+                            pos.x as f32 / self.scale_factor,
+                            pos.y as f32 / self.scale_factor,
+                        );
+                    }
                     let s = win.inner_size();
                     renderer.resize(s.width, s.height, self.scale_factor);
                 }
             }
             WindowEvent::RedrawRequested => {
+                #[cfg(target_os = "windows")]
+                if let Some(renderer) = self.renderer.as_ref() {
+                    let (width, height) = renderer.viewport_logical();
+                    self.world.set_bounds(width, height);
+                }
+                self.poll_platform_input();
                 let cmds = self
                     .tray
                     .as_ref()
@@ -238,6 +310,14 @@ impl ApplicationHandler for WinMacApp {
                 for cmd in cmds {
                     match cmd {
                         TrayCommand::ToggleCat => self.world.show_cat = !self.world.show_cat,
+                        TrayCommand::Preview(input) => self.world.push_input(input),
+                        TrayCommand::SetScale(scale) => {
+                            let active = self.config.set_scale(scale, &mut self.config_path);
+                            self.world.set_scale(active);
+                            if let Some(tray) = self.tray.as_ref() {
+                                tray.set_active_scale(active);
+                            }
+                        }
                         TrayCommand::SetDotMode(mode) => {
                             self.world.dot_mode = mode;
                             if let Some(tray) = self.tray.as_ref() {
@@ -263,11 +343,6 @@ impl ApplicationHandler for WinMacApp {
                     }
                 }
 
-                self.poll_platform_cursor();
-                while let Ok(ev) = self.input_rx.try_recv() {
-                    self.world.push_input(ev);
-                }
-
                 let now = Instant::now();
                 let dt = (now - self.last_tick).as_secs_f32();
                 self.last_tick = now;
@@ -275,7 +350,7 @@ impl ApplicationHandler for WinMacApp {
 
                 let snap = self.world.snapshot();
                 if let Some(renderer) = self.renderer.as_mut() {
-                    match renderer.render(&snap, &self.dot_style, self.config.cat.scale) {
+                    match renderer.render(&snap, &self.dot_style, self.world.params.cat_scale) {
                         Ok(()) => {}
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                             if let Some(win) = self.window.as_ref() {
@@ -293,11 +368,16 @@ impl ApplicationHandler for WinMacApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(win) = self.window.as_ref() {
-            win.request_redraw();
-        }
         let fps = self.config.display.fps_limit.clamp(15, 240) as f64;
-        let next = Instant::now() + Duration::from_secs_f64(1.0 / fps);
+        let interval = Duration::from_secs_f64(1.0 / fps);
+        let mut next = self.last_tick + interval;
+        let now = Instant::now();
+        if now >= next
+            && let Some(win) = self.window.as_ref()
+        {
+            win.request_redraw();
+            next = now + interval;
+        }
         event_loop.set_control_flow(ControlFlow::WaitUntil(next));
     }
 }
@@ -320,16 +400,18 @@ pub fn run(config: AppConfig, config_path: Option<PathBuf>) -> Result<(), String
 
 #[cfg(target_os = "windows")]
 mod windows_native {
+    use crate::platform::mouse::{self, Buttons, NOTCH};
     use cat_core::{GlobalInput, MouseButton};
     use crossbeam_channel::Sender;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use tracing::{info, warn};
     use windows_sys::Win32::{
         Foundation::{HWND, POINT},
+        UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL},
         UI::WindowsAndMessaging::{
             GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         },
     };
     use winit::window::Window;
@@ -365,42 +447,49 @@ mod windows_native {
         info!("Windows 扩展样式已设置（WS_EX_TOOLWINDOW + 置顶穿透）");
     }
 
-    pub fn query_cursor_physical() -> Option<(i32, i32)> {
+    pub fn query_cursor_physical() -> Option<(f32, f32)> {
         let mut pt = POINT { x: 0, y: 0 };
         let ok = unsafe { GetCursorPos(&mut pt) };
-        if ok != 0 { Some((pt.x, pt.y)) } else { None }
+        (ok != 0).then_some((pt.x as f32, pt.y as f32))
     }
 
-    pub fn spawn_rdev_listener(
-        tx: Sender<GlobalInput>,
-        scale_factor: f32,
-        origin_logical: (f32, f32),
-    ) {
+    fn ctrl_pressed() -> bool {
+        unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) < 0 }
+    }
+
+    pub fn spawn_rdev_listener(tx: Sender<GlobalInput>) {
         std::thread::Builder::new()
             .name("cat-rdev-win".into())
             .spawn(move || {
+                let buttons = Buttons::default();
                 let res = rdev::listen(move |event| match event.event_type {
                     rdev::EventType::MouseMove { x, y } => {
                         let _ = tx.send(GlobalInput::PointerMove {
-                            x: x as f32 / scale_factor - origin_logical.0,
-                            y: y as f32 / scale_factor - origin_logical.1,
+                            x: x as f32,
+                            y: y as f32,
                         });
                     }
                     rdev::EventType::ButtonPress(b) => {
                         if let Some(btn) = map_button(b) {
-                            let _ = tx.send(GlobalInput::MouseDown(btn));
+                            if let Some((x, y)) = query_cursor_physical() {
+                                let _ = tx.send(GlobalInput::PointerMove { x, y });
+                            }
+                            let _ = tx.send(buttons.event(btn, true, ctrl_pressed()));
                         }
                     }
                     rdev::EventType::ButtonRelease(b) => {
                         if let Some(btn) = map_button(b) {
-                            let _ = tx.send(GlobalInput::MouseUp(btn));
+                            let _ = tx.send(buttons.event(btn, false, false));
                         }
                     }
                     rdev::EventType::Wheel { delta_x, delta_y } => {
-                        let _ = tx.send(GlobalInput::Scroll {
-                            delta_x: delta_x as f32,
-                            delta_y: delta_y as f32,
-                        });
+                        if let Some(input) = mouse::wheel(
+                            delta_x as f32 * NOTCH,
+                            delta_y as f32 * NOTCH,
+                            ctrl_pressed(),
+                        ) {
+                            let _ = tx.send(input);
+                        }
                     }
                     _ => {}
                 });
@@ -419,10 +508,20 @@ mod windows_native {
             _ => None,
         }
     }
+
+    #[test]
+    fn only_the_three_primary_windows_buttons_are_mapped() {
+        assert_eq!(map_button(rdev::Button::Left), Some(MouseButton::Left));
+        assert_eq!(map_button(rdev::Button::Right), Some(MouseButton::Right));
+        assert_eq!(map_button(rdev::Button::Middle), Some(MouseButton::Middle));
+        assert_eq!(map_button(rdev::Button::Unknown(1)), None);
+        assert_eq!(map_button(rdev::Button::Unknown(2)), None);
+    }
 }
 
 #[cfg(target_os = "macos")]
 mod macos_native {
+    use crate::platform::mouse::{self, Buttons};
     use std::ptr::NonNull;
 
     use block2::RcBlock;
@@ -431,52 +530,111 @@ mod macos_native {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2_app_kit::{
-        NSColor, NSEvent, NSEventMask, NSEventType, NSScreen, NSView,
-        NSWindowCollectionBehavior,
+        NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSScreen, NSView,
+        NSWindow, NSWindowCollectionBehavior,
     };
     use objc2_foundation::MainThreadMarker;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use tracing::info;
     use winit::window::Window;
 
+    fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
+        let handle = window.window_handle().ok()?;
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return None;
+        };
+        // SAFETY: winit owns the NSView for the lifetime of this handle.
+        // Both callers run in the main-thread event loop.
+        let view = unsafe { &*appkit.ns_view.cast::<NSView>().as_ptr() };
+        view.window()
+    }
+
+    pub fn fit_overlay(window: &Window, frame: objc2_foundation::NSRect) {
+        if let Some(window) = ns_window(window)
+            && window.frame() != frame
+        {
+            window.setFrame_display(frame, false);
+        }
+    }
+
     /// 配置 macOS NSWindow 跨所有 Space 与全屏应用置顶、完全透明、忽略鼠标事件
     pub fn configure_overlay_window(window: &Window) {
-        let Ok(handle) = window.window_handle() else {
-            return;
-        };
-        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-            return;
-        };
-        unsafe {
-            let ns_view: &NSView = &*(appkit.ns_view.as_ptr() as *const NSView);
-            if let Some(ns_window) = ns_view.window() {
-                ns_window.setOpaque(false);
-                ns_window.setBackgroundColor(Some(&NSColor::clearColor()));
-                ns_window.setHasShadow(false);
-                ns_window.setIgnoresMouseEvents(true);
-                // ScreenSaverWindowLevel (1000) 确保悬浮在菜单栏与全屏应用之上
-                ns_window.setLevel(1000);
-                ns_window.setCollectionBehavior(
-                    NSWindowCollectionBehavior::CanJoinAllSpaces
-                        | NSWindowCollectionBehavior::FullScreenAuxiliary
-                        | NSWindowCollectionBehavior::Stationary
-                        | NSWindowCollectionBehavior::IgnoresCycle,
-                );
-                info!("macOS NSWindow 已启用跨 Space / 全屏置顶与完全鼠标穿透");
-            }
+        if let Some(ns_window) = ns_window(window) {
+            ns_window.setOpaque(false);
+            ns_window.setBackgroundColor(Some(&NSColor::clearColor()));
+            ns_window.setHasShadow(false);
+            ns_window.setIgnoresMouseEvents(true);
+            ns_window.setLevel(1000);
+            ns_window.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary
+                    | NSWindowCollectionBehavior::Stationary
+                    | NSWindowCollectionBehavior::IgnoresCycle,
+            );
+            info!("macOS NSWindow 已启用跨 Space / 全屏置顶与完全鼠标穿透");
         }
     }
 
     /// 通过 AppKit NSEvent::mouseLocation 查询全局光标逻辑坐标（无需辅助功能权限即可零漂移对齐）
     pub fn query_cursor_top_left_logical() -> Option<(f32, f32)> {
+        top_left(NSEvent::mouseLocation())
+    }
+
+    fn top_left(loc: objc2_foundation::NSPoint) -> Option<(f32, f32)> {
         let mtm = MainThreadMarker::new()?;
         let screens = NSScreen::screens(mtm);
         let primary = screens.firstObject()?;
         let primary_height = primary.frame().size.height;
-        let loc = NSEvent::mouseLocation();
         let x = loc.x as f32;
         let y = (primary_height - loc.y) as f32;
         Some((x, y))
+    }
+
+    fn physical_button(kind: NSEventType, number: isize) -> Option<(MouseButton, bool)> {
+        match kind {
+            NSEventType::LeftMouseDown => Some((MouseButton::Left, true)),
+            NSEventType::LeftMouseUp => Some((MouseButton::Left, false)),
+            NSEventType::RightMouseDown => Some((MouseButton::Right, true)),
+            NSEventType::RightMouseUp => Some((MouseButton::Right, false)),
+            NSEventType::OtherMouseDown if number == 2 => Some((MouseButton::Middle, true)),
+            NSEventType::OtherMouseUp if number == 2 => Some((MouseButton::Middle, false)),
+            _ => None,
+        }
+    }
+
+    fn wheel(dx: f32, dy: f32, precise: bool, ctrl: bool) -> Option<GlobalInput> {
+        // AppKit 横向增量向左为正。触控板直接给出点数，普通滚轮给出行数。
+        let unit = if precise { 1.0 } else { 16.0 };
+        mouse::wheel(-dx * unit, dy * unit, ctrl)
+    }
+
+    fn forward(event: &NSEvent, buttons: &Buttons, tx: &Sender<GlobalInput>) {
+        let kind = event.r#type();
+        let ctrl = event
+            .modifierFlags()
+            .contains(NSEventModifierFlags::Control);
+        if kind == NSEventType::ScrollWheel {
+            if let Some(input) = wheel(
+                event.scrollingDeltaX() as f32,
+                event.scrollingDeltaY() as f32,
+                event.hasPreciseScrollingDeltas(),
+                ctrl,
+            ) {
+                let _ = tx.send(input);
+            }
+        } else if let Some((button, down)) = physical_button(kind, event.buttonNumber()) {
+            // 使用事件发生时的坐标，避免快速点击、拖动结束时取到下一帧的位置。
+            let mut loc = event.locationInWindow();
+            if let Some(mtm) = MainThreadMarker::new()
+                && let Some(window) = event.window(mtm)
+            {
+                loc = window.convertPointToScreen(loc);
+            }
+            if let Some((x, y)) = top_left(loc) {
+                let _ = tx.send(GlobalInput::PointerMove { x, y });
+            }
+            let _ = tx.send(buttons.event(button, down, ctrl));
+        }
     }
 
     /// 使用 AppKit 主线程全局鼠标监听器捕获左/右/中键与滚轮（避免 rdev 在 macOS 后台线程触碰键盘 TSM 崩溃）
@@ -494,39 +652,10 @@ mod macos_native {
                 | NSEventMask::OtherMouseUp
                 | NSEventMask::ScrollWheel;
 
+            let buttons = Buttons::default();
             let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| {
                 let event = unsafe { event_ptr.as_ref() };
-                match event.r#type() {
-                    NSEventType::LeftMouseDown => {
-                        let _ = tx.send(GlobalInput::MouseDown(MouseButton::Left));
-                    }
-                    NSEventType::LeftMouseUp => {
-                        let _ = tx.send(GlobalInput::MouseUp(MouseButton::Left));
-                    }
-                    NSEventType::RightMouseDown => {
-                        let _ = tx.send(GlobalInput::MouseDown(MouseButton::Right));
-                    }
-                    NSEventType::RightMouseUp => {
-                        let _ = tx.send(GlobalInput::MouseUp(MouseButton::Right));
-                    }
-                    NSEventType::OtherMouseDown => {
-                        let _ = tx.send(GlobalInput::MouseDown(MouseButton::Middle));
-                    }
-                    NSEventType::OtherMouseUp => {
-                        let _ = tx.send(GlobalInput::MouseUp(MouseButton::Middle));
-                    }
-                    NSEventType::ScrollWheel => {
-                        let dx = event.scrollingDeltaX() as f32;
-                        let dy = event.scrollingDeltaY() as f32;
-                        if dy.abs() > 0.01 || dx.abs() > 0.01 {
-                            let _ = tx.send(GlobalInput::Scroll {
-                                delta_x: dx,
-                                delta_y: dy,
-                            });
-                        }
-                    }
-                    _ => {}
-                }
+                forward(event, &buttons, &tx);
             });
 
             let token = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block);
@@ -544,6 +673,132 @@ mod macos_native {
                     NSEvent::removeMonitor(&token);
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        use cat_core::{CatAction, CatWorld};
+        use cat_render::rig::ProceduralCatRig;
+        use objc2_core_graphics::{
+            CGEvent, CGEventFlags, CGEventType, CGMouseButton, CGScrollEventUnit,
+        };
+
+        // CGEvent 保留了 OtherMouse 的真实键号。事件只在进程内转成 NSEvent，
+        // 经实际监听回调、控制器和骨骼渲染器回放，不向桌面发出鼠标操作。
+        #[test]
+        fn appkit_button_events_reach_the_correct_paw_and_impact_frame() {
+            let mut raised = Vec::new();
+            for (button, ctrl, action, hit) in [
+                (0, false, CatAction::PawLeft, 11),
+                (1, false, CatAction::PawRight, 11),
+                (2, false, CatAction::PawBoth, 13),
+                (0, true, CatAction::PawRight, 11),
+                (3, false, CatAction::Idle, 0),
+                (4, false, CatAction::Idle, 0),
+            ] {
+                let (tx, rx) = crossbeam_channel::unbounded();
+                let buttons = Buttons::default();
+                let kinds = match button {
+                    0 => [CGEventType::LeftMouseDown, CGEventType::LeftMouseUp],
+                    1 => [CGEventType::RightMouseDown, CGEventType::RightMouseUp],
+                    _ => [CGEventType::OtherMouseDown, CGEventType::OtherMouseUp],
+                };
+                for (i, kind) in kinds.into_iter().enumerate() {
+                    let event = CGEvent::new_mouse_event(
+                        None,
+                        kind,
+                        objc2_foundation::NSPoint::new(300., 300.),
+                        CGMouseButton(button),
+                    )
+                    .unwrap();
+                    CGEvent::set_flags(
+                        Some(&event),
+                        if i == 0 && ctrl {
+                            CGEventFlags::MaskControl
+                        } else {
+                            CGEventFlags::empty()
+                        },
+                    );
+                    forward(&NSEvent::eventWithCGEvent(&event).unwrap(), &buttons, &tx);
+                }
+                let mut world = CatWorld::new(Default::default());
+                world.push_input(GlobalInput::PointerMove { x: 300., y: 300. });
+                let mut rig = ProceduralCatRig::new();
+                rig.render_frame(&world.snapshot());
+                for input in rx.try_iter() {
+                    world.push_input(input);
+                }
+                assert_eq!(
+                    world.snapshot().action,
+                    action,
+                    "button {button}, ctrl {ctrl}"
+                );
+                if hit == 0 {
+                    continue;
+                }
+                for frame in 1..=hit {
+                    world.step(1. / 60.);
+                    let state = world.snapshot();
+                    assert_eq!(state.click_ripple.is_some(), frame == hit);
+                    let image = rig.render_frame(&state);
+                    if frame == 7 {
+                        raised.push(image.to_vec());
+                    }
+                }
+            }
+            assert!(raised[0] != raised[1] && raised[0] != raised[2] && raised[1] != raised[2]);
+            assert!(raised[1] == raised[3], "Ctrl+左键应和右键显示同一帧");
+        }
+
+        #[test]
+        fn appkit_scroll_reverses_the_roll_and_excludes_zoom() {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let buttons = Buttons::default();
+            for (dx, dy, ctrl, expected) in
+                [(0, 90, false, -1.), (-90, 1, false, 1.), (0, 90, true, 0.)]
+            {
+                let e =
+                    CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, dy, dx, 0)
+                        .unwrap();
+                CGEvent::set_flags(
+                    Some(&e),
+                    if ctrl {
+                        CGEventFlags::MaskControl
+                    } else {
+                        CGEventFlags::empty()
+                    },
+                );
+                forward(&NSEvent::eventWithCGEvent(&e).unwrap(), &buttons, &tx);
+                let mut world = CatWorld::new(Default::default());
+                world.push_input(GlobalInput::PointerMove { x: 300., y: 300. });
+                for input in rx.try_iter() {
+                    world.push_input(input);
+                }
+                world.step(1. / 60.);
+                assert_eq!(world.snapshot().roll_direction, expected);
+            }
+        }
+
+        #[test]
+        fn appkit_wheel_normalizes_direction_and_line_units() {
+            assert_eq!(
+                wheel(-1.0, 2.0, false, false),
+                Some(GlobalInput::Scroll {
+                    delta_x: 16.0,
+                    delta_y: 32.0
+                })
+            );
+            assert_eq!(
+                wheel(1.0, -2.0, true, false),
+                Some(GlobalInput::Scroll {
+                    delta_x: -1.0,
+                    delta_y: -2.0
+                })
+            );
+            assert_eq!(wheel(0.0, 4.0, true, true), None);
         }
     }
 }

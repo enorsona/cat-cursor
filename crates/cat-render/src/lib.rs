@@ -1,5 +1,8 @@
+mod model;
+mod pose;
 pub mod procedural;
 pub mod rig;
+mod safe_area;
 
 use std::path::Path;
 
@@ -7,7 +10,8 @@ use bytemuck::{Pod, Zeroable};
 use cat_core::{DotMode, RenderState, SpriteSheetMeta};
 use tracing::{info, warn};
 
-use crate::rig::{ProceduralCatRig, RIG_LOGICAL_SIZE, RIG_TEX_SIZE};
+use crate::rig::{ProceduralCatRig, RIG_TEX_SIZE};
+use crate::safe_area::{Frame, SafeArea};
 
 /// 定位圆点视觉样式配置（常驻模式为白芯 + 1px 黑色高对比度描边；智能模式为柔和三层同心环）
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -150,11 +154,11 @@ pub struct CatRenderer<'window> {
 
     dot_buf: wgpu::Buffer,
     dot_bind_group: wgpu::BindGroup,
-    ripple_buf: wgpu::Buffer,
-    ripple_bind_group: wgpu::BindGroup,
+    ripples: [(wgpu::Buffer, wgpu::BindGroup); 4],
     dot_pipeline: wgpu::RenderPipeline,
 
     rig: ProceduralCatRig,
+    safe_area: SafeArea,
     external_meta: Option<SpriteSheetMeta>,
 }
 
@@ -178,8 +182,8 @@ impl<'window> CatRenderer<'window> {
             &wgpu::DeviceDescriptor {
                 label: Some("cat-cursor-device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_webgl2_defaults()
-                    .using_resolution(adapter.limits()),
+                required_limits:
+                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
             },
             None,
@@ -263,13 +267,6 @@ impl<'window> CatRenderer<'window> {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let ripple_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ripple-uniform"),
-            size: std::mem::size_of::<DotUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let screen_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("screen-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -349,13 +346,23 @@ impl<'window> CatRenderer<'window> {
             }],
         });
 
-        let ripple_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ripple-bg"),
-            layout: &dot_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: ripple_buf.as_entire_binding(),
-            }],
+        // Each simultaneous hit needs its own uniform until the pass is submitted.
+        let ripples = std::array::from_fn(|_| {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ripple-uniform"),
+                size: std::mem::size_of::<DotUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ripple-bg"),
+                layout: &dot_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buf.as_entire_binding(),
+                }],
+            });
+            (buf, group)
         });
 
         let sprite_sampler_linear = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -383,8 +390,8 @@ impl<'window> CatRenderer<'window> {
             &queue,
             &sprite_bind_group_layout,
             &sprite_buf,
-            &sprite_sampler_linear,
-            &sprite_sampler_nearest,
+            (&sprite_sampler_linear, &sprite_sampler_nearest),
+            format,
             skin,
         );
 
@@ -461,7 +468,7 @@ impl<'window> CatRenderer<'window> {
             device,
             queue,
             config,
-            scale_factor: scale_factor.max(1.0),
+            scale_factor: scale_factor.max(0.5),
             premultiplied,
             screen_buf,
             screen_bind_group,
@@ -474,10 +481,10 @@ impl<'window> CatRenderer<'window> {
             sprite_pipeline,
             dot_buf,
             dot_bind_group,
-            ripple_buf,
-            ripple_bind_group,
+            ripples,
             dot_pipeline,
             rig: ProceduralCatRig::new(),
+            safe_area: SafeArea::default(),
             external_meta,
         };
         renderer.upload_screen_uniform();
@@ -495,8 +502,22 @@ impl<'window> CatRenderer<'window> {
         self.config.width = w;
         self.config.height = h;
         self.scale_factor = s;
+        self.reset_motion();
+        self.safe_area = SafeArea::default();
         self.surface.configure(&self.device, &self.config);
         self.upload_screen_uniform();
+    }
+
+    /// 设置相对于窗口左上角的可见工作区，单位为逻辑像素。
+    /// 未设置、传入无效区域或窗口尺寸改变时使用整个视口。
+    pub fn set_safe_area(&mut self, x: f32, y: f32, width: f32, height: f32) {
+        self.safe_area.set(x, y, width, height);
+    }
+
+    /// 跨屏后清除原屏幕的落脚点、动作过渡和边缘留白历史，保留 GPU 资源。
+    pub fn reset_motion(&mut self) {
+        self.rig.reset_motion();
+        self.safe_area.reset_motion();
     }
 
     pub fn reload_skin(&mut self, skin: SkinSource) {
@@ -505,12 +526,15 @@ impl<'window> CatRenderer<'window> {
             &self.queue,
             &self.sprite_bind_group_layout,
             &self.sprite_buf,
-            &self.sprite_sampler_linear,
-            &self.sprite_sampler_nearest,
+            (&self.sprite_sampler_linear, &self.sprite_sampler_nearest),
+            self.config.format,
             skin,
         );
         self.sprite_texture = tex;
         self.sprite_bind_group = bg;
+        if self.external_meta.is_some() != meta.is_some() {
+            self.reset_motion();
+        }
         self.external_meta = meta;
     }
 
@@ -544,24 +568,23 @@ impl<'window> CatRenderer<'window> {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let scale = cat_scale.clamp(0.35, 3.0);
-        let sprite_u = if let Some(meta) = &self.external_meta {
-            let uv = meta.resolve_frame(state.action, state.direction, state.anim_time);
-            SpriteUniform {
-                center_logical: [state.cat_pos.0, state.cat_pos.1],
-                size_logical: [
-                    meta.frame_width as f32 * scale,
-                    meta.frame_height as f32 * scale,
-                ],
-                uv_rect: [uv.u0, uv.v0, uv.u1, uv.v1],
-                flip_x: u32::from(uv.flip_x),
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
-            }
+        let scale = if cat_scale.is_finite() {
+            cat_scale.clamp(0.35, 3.0)
         } else {
-            if state.has_cursor && state.show_cat {
-                let rgba = self.rig.render_frame(state);
+            1.0
+        };
+        if state.has_cursor && state.show_cat {
+            let mut sprite_u = SpriteUniform::zeroed();
+            let bounds = if let Some(meta) = &self.external_meta {
+                let uv = meta.resolve_state(state);
+                sprite_u.uv_rect = [uv.u0, uv.v0, uv.u1, uv.v1];
+                sprite_u.flip_x = u32::from(uv.flip_x);
+                Frame::External {
+                    width: meta.frame_width,
+                    height: meta.frame_height,
+                }
+            } else {
+                let (rgba, bounds) = self.rig.render_scaled(state, scale);
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &self.sprite_texture,
@@ -581,20 +604,15 @@ impl<'window> CatRenderer<'window> {
                         depth_or_array_layers: 1,
                     },
                 );
-            }
-            let sz = RIG_LOGICAL_SIZE * scale;
-            SpriteUniform {
-                center_logical: [state.cat_pos.0, state.cat_pos.1],
-                size_logical: [sz, sz],
-                uv_rect: [0.0, 0.0, 1.0, 1.0],
-                flip_x: 0,
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
-            }
-        };
-        self.queue
-            .write_buffer(&self.sprite_buf, 0, bytemuck::bytes_of(&sprite_u));
+                sprite_u.uv_rect = [0.0, 0.0, 1.0, 1.0];
+                bounds
+            };
+            (sprite_u.center_logical, sprite_u.size_logical) =
+                self.safe_area
+                    .place(self.viewport_logical(), state, scale, bounds);
+            self.queue
+                .write_buffer(&self.sprite_buf, 0, bytemuck::bytes_of(&sprite_u));
+        }
 
         let dot_mode_u = match state.dot_mode {
             DotMode::Always => 0u32,
@@ -615,20 +633,24 @@ impl<'window> CatRenderer<'window> {
         self.queue
             .write_buffer(&self.dot_buf, 0, bytemuck::bytes_of(&dot_u));
 
-        if let Some(((rx, ry), prog)) = state.click_ripple {
+        for (ripple, (buf, _)) in state.ripples.iter().zip(&self.ripples) {
+            let Some(((rx, ry), prog, size)) = *ripple else {
+                continue;
+            };
+            let fade = 1.0 - prog;
             let ripple_u = DotUniform {
                 center_logical: [rx, ry],
-                radius: 4.0 + prog * 18.0,
-                stroke_width: 1.4,
-                fill_rgba: [0.35, 0.35, 0.34, 1.0],
-                stroke_rgba: [0.0, 0.0, 0.0, 0.0],
+                radius: (42.0 - 34.0 * fade.powi(3)) * size * scale * cat_core::MODEL_SCALE,
+                stroke_width: 0.5 + 2.5 * fade,
+                fill_rgba: [0.0, 0.0, 0.0, 0.07],
+                stroke_rgba: [0.965, 0.965, 0.953, 1.0],
                 scale_factor: self.scale_factor,
                 premultiplied: u32::from(self.premultiplied),
                 style_mode: 2,
-                alpha: (1.0 - prog) * 0.42,
+                alpha: fade,
             };
             self.queue
-                .write_buffer(&self.ripple_buf, 0, bytemuck::bytes_of(&ripple_u));
+                .write_buffer(buf, 0, bytemuck::bytes_of(&ripple_u));
         }
 
         let mut encoder = self
@@ -658,10 +680,14 @@ impl<'window> CatRenderer<'window> {
                 pass.set_bind_group(1, &self.sprite_bind_group, &[]);
 
                 // 1. 点击地面柔和扩散涟漪
-                if state.click_ripple.is_some() && state.show_cat {
-                    pass.set_bind_group(2, &self.ripple_bind_group, &[]);
+                if state.show_cat {
                     pass.set_pipeline(&self.dot_pipeline);
-                    pass.draw(0..4, 0..1);
+                    for (ripple, (_, group)) in state.ripples.iter().zip(&self.ripples).rev() {
+                        if ripple.is_some() {
+                            pass.set_bind_group(2, group, &[]);
+                            pass.draw(0..4, 0..1);
+                        }
+                    }
                 }
 
                 // 2. 猫咪本体
@@ -690,10 +716,17 @@ fn create_skin_resources(
     queue: &wgpu::Queue,
     layout: &wgpu::BindGroupLayout,
     sprite_buf: &wgpu::Buffer,
-    sampler_linear: &wgpu::Sampler,
-    sampler_nearest: &wgpu::Sampler,
+    (sampler_linear, sampler_nearest): (&wgpu::Sampler, &wgpu::Sampler),
+    output: wgpu::TextureFormat,
     skin: SkinSource,
 ) -> (wgpu::Texture, wgpu::BindGroup, Option<SpriteSheetMeta>) {
+    // Native overlays commonly expose non-sRGB surfaces. Match the input
+    // transfer function so the shader does not darken amber eyes and tabby fur.
+    let format = if output.is_srgb() {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
     match skin {
         SkinSource::ProceduralVector => {
             let size = wgpu::Extent3d {
@@ -707,7 +740,7 @@ fn create_skin_resources(
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
@@ -744,7 +777,7 @@ fn create_skin_resources(
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
@@ -812,18 +845,29 @@ mod tests {
             let snap = world.snapshot();
             let bytes = rig.render_frame(&snap);
             assert_eq!(bytes.len(), (RIG_TEX_SIZE * RIG_TEX_SIZE * 4) as usize);
-            let opaque = bytes.chunks_exact(4).filter(|p| p[3] > 200).count();
+            let opaque = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[3] > 200)
+                .count();
             assert!(opaque > 2500, "coat {coat:?} too small: {opaque}");
             let sum: u64 = bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|p| u64::from(p[0]) * 3 + u64::from(p[1]) * 5 + u64::from(p[2]) * 7)
                 .sum();
             sums.push((coat, sum));
         }
-        // 确保 6 套皮肤渲染结果互不相同
+        // 确保内置皮肤渲染结果互不相同
         for i in 0..sums.len() {
             for j in (i + 1)..sums.len() {
-                assert_ne!(sums[i].1, sums[j].1, "coats {:?} and {:?} identical", sums[i].0, sums[j].0);
+                assert_ne!(
+                    sums[i].1, sums[j].1,
+                    "coats {:?} and {:?} identical",
+                    sums[i].0, sums[j].0
+                );
             }
         }
     }

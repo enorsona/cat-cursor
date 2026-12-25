@@ -186,9 +186,24 @@ impl SpriteSheetMeta {
         serde_json::from_str(src)
     }
 
+    /// 外部精灵使用独立的上下滚动片段；旧图集没有 scroll_down 时仍复用 scroll_up。
+    pub fn resolve_state(&self, state: &crate::RenderState) -> FrameUv {
+        if state.action == CatAction::Roll
+            && state.roll_direction > 0.
+            && self.animations.contains_key("scroll_down")
+        {
+            self.frame_for_key("scroll_down", state.anim_time)
+        } else {
+            self.resolve_frame(state.action, state.direction, state.anim_time)
+        }
+    }
+
     /// 按动作、朝向和动画时间解析当前帧 UV 坐标
     pub fn resolve_frame(&self, action: CatAction, dir: Direction8, anim_time: f32) -> FrameUv {
-        let key = action.anim_key(dir);
+        self.frame_for_key(action.anim_key(dir), anim_time)
+    }
+
+    fn frame_for_key(&self, key: &str, anim_time: f32) -> FrameUv {
         let spec = self
             .animations
             .get(key)

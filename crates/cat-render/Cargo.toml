@@ -8,6 +8,7 @@ license.workspace = true
 bytemuck.workspace = true
 cat-core.workspace = true
 image.workspace = true
+glam = "0.33"
 pollster.workspace = true
 tiny-skia.workspace = true
 tracing.workspace = true

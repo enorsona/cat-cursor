@@ -1,0 +1,524 @@
+//! Orthographic surface buffer. A projected ellipsoid gives both the visible
+//! depth and distance to the silhouette. This lets paws pass in front of the
+//! face and the tail wrap around the body without switching draw order.
+use super::*;
+mod maine;
+use glam::{Mat2, Vec3Swizzles};
+
+const SIDE: usize = RIG_TEX_SIZE as usize;
+const OUTLINE: f32 = 3.1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Body,
+    Head,
+    Ruff,
+    Ear,
+    Leg(usize),
+    Tail,
+}
+
+#[derive(Clone, Copy)]
+struct Pixel {
+    depth: f32,
+    edge: f32,
+    part: Part,
+    along: f32,
+    shadow: f32,
+}
+
+const EMPTY: Pixel = Pixel {
+    depth: -1e4,
+    edge: -1e4,
+    part: Part::Body,
+    along: 0.,
+    shadow: 0.,
+};
+
+pub(super) struct Surface {
+    field: Vec<Pixel>,
+    longhair: bool,
+}
+
+impl Surface {
+    pub(super) fn visible(&self, at: Vec3) -> bool {
+        let point = screen(at);
+        let index = point.y as usize * SIDE + point.x as usize;
+        self.field
+            .get(index)
+            .is_some_and(|px| px.part == Part::Head || px.depth < project(at).z + 0.5)
+    }
+    pub(super) fn new() -> Self {
+        Self {
+            field: vec![EMPTY; SIDE * SIDE],
+            longhair: false,
+        }
+    }
+
+    fn span(center: f32, half: f32) -> std::ops::Range<usize> {
+        (center - half) as usize..((center + half).ceil() as usize).min(SIDE)
+    }
+
+    fn ellipsoid(&mut self, center: Vec3, axes: Mat3, part: Part, along: f32) {
+        // If v is a point on the unit sphere, the projected surface is
+        // M v. Solve its first two rows for the nearest point on the ray,
+        // then advance toward the viewer by the remaining chord length.
+        let m = Mat3::from_cols(
+            project(axes.x_axis),
+            project(axes.y_axis),
+            project(axes.z_axis),
+        );
+        let x = m.row(0);
+        let y = m.row(1);
+        let z = m.row(2);
+        let metric = Mat2::from_cols(vec2(x.dot(x), x.dot(y)), vec2(x.dot(y), y.dot(y)));
+        let inv = metric.inverse();
+        let slope = inv * vec2(z.dot(x), z.dot(y));
+        let chord = (z - x * slope.x - y * slope.y).length();
+        let c = screen(center) - Vec2::splat(0.5);
+        let extent = (vec2(x.length(), y.length()) + OUTLINE + 3.5) * PIXELS;
+        let depth = project(center).z;
+        let start = Self::span(c.x, extent.x);
+        for j in Self::span(c.y, extent.y) {
+            let dy = (j as f32 - c.y) / PIXELS;
+            for i in start.clone() {
+                let d = vec2((i as f32 - c.x) / PIXELS, dy);
+                let grad = inv * d;
+                let norm = grad.dot(d);
+                let edge = if norm < 1e-5 {
+                    extent.min_element() / PIXELS - 6.6
+                } else {
+                    (1. - norm.sqrt()) * (norm / grad.length_squared()).sqrt()
+                };
+                let pixel = &mut self.field[j * SIDE + i];
+                let first_hit = self.longhair && pixel.edge < 0. && edge >= 0.;
+                pixel.edge = pixel.edge.max(edge);
+                // Transparent padding around tiny locks can otherwise take
+                // the depth of a visible surface behind them.
+                if edge < -2. || (self.longhair && pixel.edge >= 0. && edge < 0.) {
+                    continue;
+                }
+                let near = depth + slope.dot(d) + chord * (1. - norm).max(0.).sqrt();
+                if first_hit || near > pixel.depth {
+                    pixel.depth = near;
+                    pixel.part = part;
+                    pixel.along = along;
+                }
+            }
+        }
+    }
+
+    fn shadow(&mut self, p: Vec3, radius: f32, pose: &Pose) {
+        let ground = vec2(pose.root.x, pose.root.z);
+        let scale = pose.shadow.scale;
+        let at = ground + (p.xz() - ground) * scale;
+        let c = screen(vec3(at.x, 0., at.y));
+        let fade = 3. + p.y.max(0.) * 0.12;
+        let r = radius * scale;
+        let extent = (r + fade) * PIXELS;
+        let start = Self::span(c.x, extent);
+        for j in Self::span(c.y, extent * ELEV_SIN) {
+            let y = (j as f32 - c.y) / (PIXELS * ELEV_SIN);
+            for i in start.clone() {
+                let x = (i as f32 - c.x) / PIXELS;
+                let opacity = smooth(0.5 + (r - (x * x + y * y).sqrt()) / (2. * fade))
+                    * 0.16
+                    * pose.shadow.alpha;
+                let pixel = &mut self.field[j * SIDE + i];
+                pixel.shadow = pixel.shadow.max(opacity);
+            }
+        }
+    }
+
+    fn shapes(&mut self, b: &Skeleton, p: &Pose, coat: CatCoat) {
+        let distance = b.chest.distance(b.pelvis);
+        let spine = b.spine_control();
+        let mut girth = (28. / distance.max(8.)).sqrt().sqrt().clamp(0.93, 1.13);
+        if self.longhair {
+            girth *= 1.1;
+        }
+        let rump = (14.8 + 4.2 * b.upright) * girth;
+        let chest = (14.6 + 1.8 * b.upright) * girth;
+        let mut ball = |center: Vec3, radius: f32, part: Part, along: f32| {
+            self.ellipsoid(
+                center,
+                Mat3::from_diagonal(Vec3::splat(radius)),
+                part,
+                along,
+            );
+            self.shadow(center, radius, p);
+        };
+        let curve =
+            |a: Vec3, ctl: Vec3, end: Vec3, t: f32| a.lerp(ctl, t).lerp(ctl.lerp(end, t), t);
+        for n in 0..=9 {
+            let t = n as f32 / 9.;
+            ball(
+                curve(b.pelvis, spine, b.chest, t),
+                rump + (chest - rump) * t,
+                Part::Body,
+                t,
+            );
+        }
+        for n in 1..=6 {
+            let t = n as f32 / 6.;
+            ball(
+                curve(b.chest, b.neck, b.head, t),
+                chest + (10.6 + 2. * b.upright - chest) * t.sqrt(),
+                Part::Body,
+                1. + t,
+            );
+        }
+        // When sitting or curled up, the underside rests on the floor
+        // between tucked paws. Do not bridge separate strides or a jump.
+        let tuck = smooth((24. - p.pelvis.y) / 7.) * (1. - smooth((p.root.roll.abs() - 0.2) / 0.4));
+        if tuck > 0.01 && p.root.pitch.abs() < 0.3 {
+            for (i, j) in [(0, 1), (2, 3), (0, 2), (1, 3)] {
+                let a = b.legs[i].foot;
+                let c = b.legs[j].foot;
+                let y = a.y.max(c.y) - p.root.y;
+                if y < 8. {
+                    for n in 1..6 {
+                        ball(a.lerp(c, n as f32 / 6.), 5.2 * tuck, Part::Body, 0.);
+                    }
+                }
+            }
+        }
+        for (i, leg) in b.legs.iter().enumerate() {
+            let ctl = leg.knee * 1.7 - (leg.shoulder + leg.paw) * 0.35;
+            let shoulder = if i < 2 { 7.4 } else { 8.6 + 3.4 * b.upright };
+            let knee = if i < 2 { 6.4 } else { 7.2 + 2.3 * b.upright };
+            for n in 0..=12 {
+                let t = n as f32 / 12.;
+                let radius = shoulder * (1. - t).powi(2) + 2. * knee * t * (1. - t) + 5.1 * t * t;
+                ball(
+                    curve(leg.shoulder, ctl, leg.paw, t),
+                    radius,
+                    Part::Leg(i),
+                    t,
+                );
+            }
+        }
+        for (i, segment) in b.tail.windows(2).enumerate() {
+            let start = tail_radius(i, coat);
+            let end = tail_radius(i + 1, coat);
+            for n in 0..=3 {
+                let t = n as f32 / 3.;
+                ball(
+                    segment[0].lerp(segment[1], t),
+                    start + (end - start) * t,
+                    Part::Tail,
+                    (i as f32 + t) / 12.,
+                );
+            }
+        }
+        for (i, leg) in b.legs.iter().enumerate() {
+            let x = Vec3::Y.cross(leg.toe_dir).normalize_or(Vec3::X);
+            let y = leg.toe_dir.cross(x).normalize_or(Vec3::Y);
+            self.ellipsoid(
+                leg.foot,
+                Mat3::from_cols(x * 5.2, y * 4.5, leg.toe_dir * 7.),
+                Part::Leg(i),
+                1.,
+            );
+            self.shadow(leg.foot, 6., p);
+        }
+        self.ellipsoid(
+            b.head,
+            b.head_axes * Mat3::from_diagonal(SKULL),
+            Part::Head,
+            0.,
+        );
+        self.shadow(b.head, 19., p);
+        if self.longhair {
+            self.long_coat(b, p);
+            return;
+        }
+        // Taper the ears from thick bases into soft points. Distribute
+        // flex along their length so a flick doesn't open a seam at the base.
+        for (i, ear) in p.ears.iter().enumerate() {
+            let sign = if i == 0 { 1. } else { -1. };
+            let base = vec3(15. * sign, 13., -2.);
+            for j in 0..=14 {
+                let t = j as f32 / 14.;
+                let bend = smooth(1. - t * 0.86);
+                let rot = rotation(0., -ear.pitch * bend, -ear.splay * sign * bend);
+                let at = base + rot * vec3((0.5 - t) * sign, 27. - 27. * t, -0.5 + 2. * t);
+                let width = 1.9 + 10. * (1. - (1. - t).powf(1.65));
+                let radii = vec3(width, 2.0 + width * 0.46, 0.85 * width);
+                self.ellipsoid(
+                    b.head + b.head_axes * at,
+                    b.head_axes * rot * Mat3::from_diagonal(radii),
+                    Part::Ear,
+                    t,
+                );
+            }
+        }
+    }
+
+    // Smooth the silhouette rather than blurring the final image. At 2×
+    // resolution a sparse Gaussian on the distance field fills pinches at
+    // the ear bases, knees and neck without softening the markings.
+    fn contour(&self, i: usize) -> f32 {
+        let px = self.field[i];
+        if !(-5.5..2.5).contains(&px.edge) || i < 9 * SIDE || i >= self.field.len() - 9 * SIDE {
+            return px.edge;
+        }
+        let mut avg = 0.;
+        let weights = [1., 4., 6., 4., 1.];
+        for (y, wy) in weights.iter().enumerate() {
+            let at = i + y * 4 * SIDE - 8 * SIDE - 8;
+            for (x, wx) in weights.iter().enumerate() {
+                avg += wy * wx * self.field[at + x * 4].edge.max(-6.6);
+            }
+        }
+        let smooth = avg / 256.;
+        let weight = match px.part {
+            Part::Tail | Part::Ruff => 0.24,
+            Part::Ear if px.along < 0.12 => 0.48,
+            _ => 1.,
+        };
+        px.edge + ((smooth - px.edge) * weight).clamp(-0.85, 1.6)
+    }
+
+    pub(super) fn draw(&mut self, out: &mut Pixmap, b: &Skeleton, p: &Pose, coat: CatCoat) {
+        self.field.fill(EMPTY);
+        self.longhair = coat == CatCoat::MaineCoon;
+        self.shapes(b, p, coat);
+        let ink = Fur::new(b, coat, p);
+        for (index, rgba) in out.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let pixel = self.field[index];
+            let edge = self.contour(index);
+            let border = ((edge + OUTLINE) * PIXELS + 0.5).clamp(0., 1.);
+            if border == 0. {
+                rgba.copy_from_slice(&[0, 0, 0, (pixel.shadow * 255.) as u8]);
+                continue;
+            }
+            let coverage = (edge * PIXELS + 0.5).clamp(0., 1.);
+            let mut rgb = vec3(246., 246., 243.);
+            if coverage > 0. {
+                let xy = vec2((index % SIDE) as f32, (index / SIDE) as f32);
+                let q = (xy + 0.5 - CENTER) / PIXELS;
+                let pos = vec3(
+                    q.x,
+                    pixel.depth * ELEV_SIN - q.y * ELEV_COS,
+                    q.y * ELEV_SIN + pixel.depth * ELEV_COS,
+                );
+                let mut fur = ink.color(pixel, pos);
+                if self.longhair && index >= 6 * SIDE && (6..SIDE - 6).contains(&(index % SIDE)) {
+                    // A little soft contact shade where the chin meets the
+                    // collar or a paw lies across the chest.
+                    let shade =
+                        |other: usize| smooth((self.field[other].depth - pixel.depth - 0.6) * 0.16);
+                    let top = shade(index - 6 * SIDE);
+                    let left = shade(index - 6);
+                    let right = shade(index + 6);
+                    fur *= 1. - 0.13 * top - 0.076 * left - 0.05 * right;
+                }
+                // Only draw a fine seam at a real occlusion, never around
+                // every individual bone or where two surfaces merge.
+                if edge > 0.7 && index >= SIDE && index + SIDE < self.field.len() {
+                    let mut rim: f32 = 0.;
+                    for k in [index - 1, index + 1, index - SIDE, index + SIDE] {
+                        let other = self.field[k];
+                        if other.part != pixel.part
+                            && other.edge > 0.
+                            && !matches!(
+                                (pixel.part, other.part),
+                                (Part::Head, Part::Ear) | (Part::Ear, Part::Head)
+                            )
+                        {
+                            rim = rim.max(smooth((pixel.depth - other.depth - 3.) / 8.));
+                        }
+                    }
+                    fur = fur.lerp(ink.rim, rim * if self.longhair { 0.32 } else { 0.95 });
+                }
+                rgb = rgb.lerp(fur, coverage);
+            }
+            rgb *= border;
+            rgba.copy_from_slice(&[
+                rgb.x as u8,
+                rgb.y as u8,
+                rgb.z as u8,
+                ((border + pixel.shadow * (1. - border)) * 255.) as u8,
+            ]);
+        }
+    }
+}
+
+// Anchor each band to a cross section of the same curved spine that
+// shapes the torso. A uniform screen-space pattern bunches up during rolls.
+struct Band {
+    center: Vec3,
+    tangent: Vec3,
+    width: f32,
+    extent: f32,
+}
+
+impl Band {
+    fn along_spine(b: &Skeleton) -> [Self; 5] {
+        let bend = b.spine_control();
+        std::array::from_fn(|i| {
+            let t = i as f32 * 0.25 - 0.01;
+            let a = b.pelvis.lerp(bend, t);
+            let c = bend.lerp(b.chest, t);
+            Self {
+                center: a.lerp(c, t),
+                tangent: (c - a).normalize_or_zero(),
+                width: if i == 0 || i == 4 { 1.9 } else { 2.1 },
+                extent: if i % 2 == 0 { 0.08 } else { -0.36 },
+            }
+        })
+    }
+
+    fn ink(&self, pos: Vec3, back: Vec3) -> f32 {
+        let offset = pos - self.center;
+        let along = offset.dot(self.tangent).abs();
+        if along > self.width + 0.25 {
+            return 0.;
+        }
+        let height = offset.normalize_or_zero().dot(back);
+        let taper = smooth((height - self.extent) * 1.5).sqrt();
+        smooth((self.width * taper - along) * 1.9 + 0.5) * smooth(taper * 4.)
+    }
+}
+
+impl Skeleton {
+    fn spine_control(&self) -> Vec3 {
+        let distance = self.chest.distance(self.pelvis);
+        (self.pelvis + self.chest) * 0.5
+            + self.back * (1.5 + (28. - distance) * 0.35).clamp(-2., 7.)
+    }
+}
+
+struct Fur<'a> {
+    b: &'a Skeleton,
+    p: &'a Pose,
+    head_inverse: Mat3,
+    longhair: Option<maine::CoatSpace>,
+    bands: [Band; 5],
+    coat: CatCoat,
+    base: Vec3,
+    rim: Vec3,
+}
+
+impl<'a> Fur<'a> {
+    fn new(b: &'a Skeleton, coat: CatCoat, p: &'a Pose) -> Self {
+        let (base, rim) = match coat {
+            CatCoat::Black => (Vec3::splat(5.), Vec3::splat(65.)),
+            CatCoat::MaineCoon => (vec3(171., 168., 168.), vec3(71., 64., 63.)),
+            CatCoat::Orange => (vec3(238., 142., 53.), vec3(180., 82., 15.)),
+            CatCoat::Tuxedo => (vec3(24., 27., 34.), vec3(72., 78., 92.)),
+            CatCoat::Calico => (vec3(252., 247., 238.), vec3(214., 202., 184.)),
+            CatCoat::Siamese => (vec3(243., 231., 211.), vec3(183., 161., 140.)),
+            CatCoat::White => (vec3(250., 249., 246.), vec3(213., 206., 192.)),
+        };
+        Self {
+            b,
+            p,
+            coat,
+            base,
+            rim,
+            head_inverse: b.head_axes.inverse(),
+            longhair: (coat == CatCoat::MaineCoon).then(|| maine::CoatSpace::new(b, p)),
+            bands: Band::along_spine(b),
+        }
+    }
+
+    fn color(&self, pixel: Pixel, pos: Vec3) -> Vec3 {
+        let b = self.b;
+        let local = self.head_inverse * (pos - b.head);
+        let body = (pos - b.pelvis).dot(b.back);
+        let white = vec3(250., 249., 245.);
+        let points = vec3(74., 52., 40.);
+        match self.coat {
+            CatCoat::Black | CatCoat::White => self.base,
+            CatCoat::MaineCoon => {
+                self.silver_tabby(self.longhair.as_ref().unwrap(), pixel, pos, local, body)
+            }
+            CatCoat::Tuxedo => match pixel.part {
+                Part::Head
+                    if local.y < -6. && local.x.abs() < 6. - local.y * 0.48 && local.z > 0. =>
+                {
+                    white
+                }
+                Part::Body if body < -5. => white,
+                Part::Leg(_) if pixel.along > 0.8 => white,
+                _ => self.base,
+            },
+            CatCoat::Siamese => match pixel.part {
+                Part::Head if local.z > 10. => points,
+                Part::Ear | Part::Tail => points,
+                Part::Leg(_) if pixel.along > 0.65 => points,
+                _ => self.base,
+            },
+            CatCoat::Calico => match pixel.part {
+                Part::Ear | Part::Head if local.x < -4. && local.y > 0. => vec3(236., 139., 50.),
+                Part::Ear | Part::Head if local.x > 5. && local.y > 4. => vec3(44., 38., 46.),
+                Part::Tail | Part::Leg(3) => vec3(44., 38., 46.),
+                Part::Body if pos.distance(b.pelvis) < 17. => vec3(236., 139., 50.),
+                _ => self.base,
+            },
+            CatCoat::Orange => {
+                let stripe = vec3(197., 95., 20.);
+                let amount = match pixel.part {
+                    Part::Head => {
+                        let x = local.x.abs();
+                        let brow = x.min((x - 7.).abs());
+                        let forehead = smooth((2.15 - brow) * 1.4)
+                            * smooth((local.y - 9.) * 0.25)
+                            * smooth((local.z + 2.) * 0.25)
+                            * (1. - self.p.spinner.alpha);
+                        // The stripe on the back of the head widens near
+                        // the crown and does not disappear with the face.
+                        let rear_x = 10.6 - 0.09 * local.y;
+                        let rear = if x < 4. {
+                            smooth((2.45 - x) * 1.1)
+                                * smooth((local.y - 2.) * 0.22)
+                                * smooth((-local.z - 3.) * 0.22)
+                        } else {
+                            smooth((2.25 - (x - rear_x).abs()) * 1.1)
+                                * smooth((local.y - 5.) * 0.2)
+                                * smooth((-local.z - 5.) * 0.22)
+                        };
+                        let cheek = local.y - 0.39 * local.z + 4.3;
+                        let whiskers = smooth((1.75 - (cheek.abs() - 2.45).abs()) * 1.2)
+                            * smooth((x - 19.5) * 0.65)
+                            * smooth((local.z + 1.) * 0.32);
+                        forehead.max(rear).max(whiskers)
+                    }
+                    Part::Body => self
+                        .bands
+                        .iter()
+                        .map(|band| band.ink(pos, b.back))
+                        .fold(0., f32::max),
+                    Part::Leg(i) => {
+                        let limb = &b.legs[i];
+                        let length = limb.paw.distance(limb.shoulder);
+                        let u =
+                            (pos - limb.paw).dot((limb.shoulder - limb.paw).normalize_or_zero());
+                        smooth(1.55 - ((u - 6.5).abs() - 2.6).abs())
+                            * smooth((length - 7.) / 6.)
+                            * smooth(
+                                (pos - limb.paw).dot(
+                                    (limb.shoulder
+                                        - b.chest.lerp(b.pelvis, if i < 2 { 0. } else { 1. }))
+                                    .normalize_or_zero(),
+                                ) / 4.,
+                            )
+                    }
+                    Part::Tail => {
+                        let segment = pixel.along * 12.;
+                        let band = (segment - 2.5).rem_euclid(2.2);
+                        if segment > 10.6 || (segment > 1.8 && band.min(2.2 - band) < 0.4) {
+                            1.
+                        } else {
+                            0.
+                        }
+                    }
+                    Part::Ear | Part::Ruff => 0.,
+                };
+                self.base.lerp(stripe, amount)
+            }
+        }
+    }
+}

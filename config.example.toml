@@ -21,17 +21,17 @@ fill_rgba = [1.0, 1.0, 1.0, 1.0]
 stroke_rgba = [0.0, 0.0, 0.0, 1.0]
 
 [cat]
-# 相对于光标定位点的默认锚点偏移（逻辑像素），避免遮挡点击位置
-offset_x = 30.0
-offset_y = 30.0
-# 猫咪缩放倍数（1.0 为默认优雅尺寸，可在 0.35 - 3.0 调整）
+# 额外的跟随目标偏移（逻辑像素）。默认以光标为落爪目标，身体位置随朝向变化
+offset_x = 0.0
+offset_y = 0.0
+# 猫咪缩放倍数，1.0 表示 100%，范围为 0.35 到 3.0。托盘「桌宠大小」会保存此项。
 scale = 1.0
 # 弹簧刚度与阻尼
 spring_stiffness = 170.0
 spring_damping = 20.5
-# 静止多少秒后坐下 / 趴下入睡
-sit_after_secs = 1.8
-idle_sleep_secs = 5.5
+# 从光标静止开始计时，分别在这两个时间点坐下和开始趴下
+sit_after_secs = 1.0
+idle_sleep_secs = 2.2
 
 [skin]
 # 内置实时 3D 骨骼矢量皮肤预设（可在托盘菜单实时热切）：
@@ -41,6 +41,7 @@ idle_sleep_secs = 5.5
 #   "calico"  = 三花猫
 #   "siamese" = 暹罗猫
 #   "white"   = 白团子（异瞳）
+#   "maine_coon" = 缅因猫（少爷，银灰虎斑）
 preset = "black"
 
 # 如需使用外部 PNG 精灵图 + TOML/JSON 帧配置，填写下方路径（留空则使用上方内置矢量皮肤）：

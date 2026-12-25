@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "cat-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2 0.6.2",
  "cat-core",
@@ -402,13 +402,16 @@ dependencies = [
  "evdev",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "raw-window-handle",
  "rdev",
  "serde",
  "serde_json",
  "smithay-client-toolkit",
+ "tempfile",
  "toml",
+ "toml_edit 0.22.27",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
@@ -420,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "cat-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -429,10 +432,11 @@ dependencies = [
 
 [[package]]
 name = "cat-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "cat-core",
+ "glam",
  "image",
  "pollster",
  "tiny-skia 0.12.0",
@@ -921,6 +925,12 @@ dependencies = [
  "log",
  "xml-rs",
 ]
+
+[[package]]
+name = "glam"
+version = "0.33.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37bfe73dc8ec21f54d181e5a60554327ec3f1c600c455a75ccbfc65d2106a6c4"
 
 [[package]]
 name = "glow"

@@ -82,16 +82,19 @@ pub enum CatCoat {
     Calico,
     Siamese,
     White,
+    #[serde(alias = "mainecoon", alias = "maine-coon")]
+    MaineCoon,
 }
 
 impl CatCoat {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Black,
         Self::Orange,
         Self::Tuxedo,
         Self::Calico,
         Self::Siamese,
         Self::White,
+        Self::MaineCoon,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -102,6 +105,7 @@ impl CatCoat {
             Self::Calico => "calico",
             Self::Siamese => "siamese",
             Self::White => "white",
+            Self::MaineCoon => "maine_coon",
         }
     }
 
@@ -113,6 +117,7 @@ impl CatCoat {
             Self::Calico => "三花猫",
             Self::Siamese => "暹罗猫",
             Self::White => "白团子（异瞳）",
+            Self::MaineCoon => "缅因猫（少爷）",
         }
     }
 
@@ -123,6 +128,7 @@ impl CatCoat {
             "calico" | "tricolor" => Self::Calico,
             "siamese" => Self::Siamese,
             "white" => Self::White,
+            "maine_coon" | "mainecoon" | "maine-coon" => Self::MaineCoon,
             _ => Self::Black,
         }
     }
@@ -168,9 +174,30 @@ pub enum CatAction {
     Roll,
     Purr360,
     SpinFall,
+    Stretch,
+    Loading,
+    Meow,
 }
 
 impl CatAction {
+    /// 各动作单次完整片段长度（秒），实际步频、快速唤醒与滚轮由控制器调速。
+    pub const fn duration(self) -> f32 {
+        match self {
+            Self::Idle | Self::Sit => 4.0,
+            Self::Walk => 0.72,
+            Self::Run => 0.44,
+            Self::Loading => 3.2,
+            Self::LieDown => 2.1,
+            Self::Sleep | Self::SpinFall => 3.6,
+            Self::WakeUp | Self::Stretch => 2.8,
+            Self::PawLeft | Self::PawRight => 0.42,
+            Self::PawBoth => 0.52,
+            Self::Roll => 0.64,
+            Self::Purr360 => 2.6,
+            Self::Meow => 1.1,
+        }
+    }
+
     pub fn anim_key(self, dir: Direction8) -> &'static str {
         match self {
             Self::Walk | Self::Run => dir.anim_key(),
@@ -181,10 +208,17 @@ impl CatAction {
             Self::PawBoth => "click_middle",
             Self::Roll => "scroll_up",
             Self::Purr360 | Self::SpinFall => "shake",
+            Self::Stretch => "stretch",
+            Self::Loading => "loading",
+            Self::Meow => "meow",
         }
     }
 
     pub const fn is_resting(self) -> bool {
         matches!(self, Self::LieDown | Self::Sleep)
+    }
+
+    pub const fn is_striking(self) -> bool {
+        matches!(self, Self::PawLeft | Self::PawRight | Self::PawBoth)
     }
 }

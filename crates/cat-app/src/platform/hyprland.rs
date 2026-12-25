@@ -32,11 +32,13 @@ use smithay_client_toolkit::{
 use tracing::{debug, info, warn};
 use wayland_client::{
     Connection, Proxy, QueueHandle,
+    backend::WaylandError,
     globals::registry_queue_init,
     protocol::{wl_output, wl_surface},
 };
 
 use crate::config::AppConfig;
+use crate::platform::mouse::{self, Buttons, NOTCH};
 use crate::tray::{TrayCommand, TrayController};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,8 +71,9 @@ impl HyprlandIpc {
     fn from_env() -> Result<Self, String> {
         let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
             .map_err(|_| "未设置 XDG_RUNTIME_DIR 环境变量".to_string())?;
-        let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
-            .map_err(|_| "未检测到 HYPRLAND_INSTANCE_SIGNATURE，当前会话可能不是 Hyprland".to_string())?;
+        let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").map_err(|_| {
+            "未检测到 HYPRLAND_INSTANCE_SIGNATURE，当前会话可能不是 Hyprland".to_string()
+        })?;
         let socket_path = PathBuf::from(runtime_dir)
             .join("hypr")
             .join(sig)
@@ -138,10 +141,7 @@ impl HyprlandIpc {
             let scale = m.scale.max(0.5);
             let lw = m.width as f32 / scale;
             let lh = m.height as f32 / scale;
-            gx >= m.x as f32
-                && gx < m.x as f32 + lw
-                && gy >= m.y as f32
-                && gy < m.y as f32 + lh
+            gx >= m.x as f32 && gx < m.x as f32 + lw && gy >= m.y as f32 && gy < m.y as f32 + lh
         }) {
             return (m.x, m.y);
         }
@@ -159,12 +159,55 @@ fn parse_cursorpos(raw: &str) -> Option<(f32, f32)> {
     Some((x, y))
 }
 
+#[derive(Default)]
+struct EvdevPointer {
+    buttons: Buttons,
+    ctrl: [bool; 2],
+}
+
+impl EvdevPointer {
+    fn input(
+        &mut self,
+        ev: evdev::InputEvent,
+        keyboard_ctrl: impl FnOnce() -> bool,
+    ) -> Option<GlobalInput> {
+        use evdev::{EventSummary, KeyCode, RelativeAxisCode};
+        let ctrl = || self.ctrl[0] || self.ctrl[1] || keyboard_ctrl();
+        match ev.destructure() {
+            EventSummary::Key(_, code @ (KeyCode::KEY_LEFTCTRL | KeyCode::KEY_RIGHTCTRL), v) => {
+                // 键鼠共用一个设备时，按事件顺序处理 Ctrl。
+                self.ctrl[usize::from(code == KeyCode::KEY_RIGHTCTRL)] = v != 0;
+                None
+            }
+            EventSummary::Key(_, code, value @ (0 | 1)) => {
+                let button = match code {
+                    KeyCode::BTN_LEFT => MouseButton::Left,
+                    KeyCode::BTN_RIGHT => MouseButton::Right,
+                    KeyCode::BTN_MIDDLE => MouseButton::Middle,
+                    _ => return None,
+                };
+                let pressed = value == 1;
+                let ctrl = pressed && button == MouseButton::Left && ctrl();
+                Some(self.buttons.event(button, pressed, ctrl))
+            }
+            EventSummary::RelativeAxis(_, RelativeAxisCode::REL_WHEEL, value) => {
+                mouse::wheel(0.0, value as f32 * NOTCH, ctrl())
+            }
+            EventSummary::RelativeAxis(_, RelativeAxisCode::REL_HWHEEL, value) => {
+                mouse::wheel(value as f32 * NOTCH, 0.0, ctrl())
+            }
+            _ => None,
+        }
+    }
+}
+
 /// 后台 evdev 线程：监听所有支持 BTN_LEFT 的指针设备；若无 /dev/input 权限则优雅降级不 panic
 fn spawn_evdev_listener(tx: Sender<GlobalInput>, stop_flag: Arc<AtomicBool>) {
     std::thread::Builder::new()
         .name("cat-evdev".into())
         .spawn(move || {
-            let mut devices: Vec<evdev::Device> = Vec::new();
+            let mut devices = Vec::new();
+            let mut keyboards = Vec::new();
             let mut perm_denied = false;
 
             for (_path, dev) in evdev::enumerate() {
@@ -175,7 +218,12 @@ fn spawn_evdev_listener(tx: Sender<GlobalInput>, stop_flag: Arc<AtomicBool>) {
                     if let Err(err) = dev.set_nonblocking(true) {
                         debug!(%err, "设置 evdev 非阻塞失败");
                     }
-                    devices.push(dev);
+                    devices.push((dev, EvdevPointer::default()));
+                } else if dev.supported_keys().is_some_and(|keys| {
+                    keys.contains(evdev::KeyCode::KEY_LEFTCTRL)
+                        || keys.contains(evdev::KeyCode::KEY_RIGHTCTRL)
+                }) {
+                    keyboards.push(dev);
                 }
             }
 
@@ -186,13 +234,11 @@ fn spawn_evdev_listener(tx: Sender<GlobalInput>, stop_flag: Arc<AtomicBool>) {
                         if p.file_name()
                             .and_then(|s| s.to_str())
                             .is_some_and(|n| n.starts_with("event"))
+                            && let Err(e) = std::fs::File::open(&p)
+                            && e.kind() == std::io::ErrorKind::PermissionDenied
                         {
-                            if let Err(e) = std::fs::File::open(&p)
-                                && e.kind() == std::io::ErrorKind::PermissionDenied
-                            {
-                                perm_denied = true;
-                                break;
-                            }
+                            perm_denied = true;
+                            break;
                         }
                     }
                 }
@@ -207,45 +253,29 @@ fn spawn_evdev_listener(tx: Sender<GlobalInput>, stop_flag: Arc<AtomicBool>) {
                 return;
             }
 
-            info!(device_count = devices.len(), "evdev 全局点击/滚轮监听已启动");
+            info!(
+                device_count = devices.len(),
+                "evdev 全局点击/滚轮监听已启动"
+            );
 
+            // 独立键盘只在左键按下或滚动时查询 Ctrl 是否按住，不读取键盘事件流。
+            let keyboard_ctrl = || {
+                keyboards.iter().any(|dev| {
+                    dev.get_key_state().is_ok_and(|keys| {
+                        keys.contains(evdev::KeyCode::KEY_LEFTCTRL)
+                            || keys.contains(evdev::KeyCode::KEY_RIGHTCTRL)
+                    })
+                })
+            };
             while !stop_flag.load(Ordering::Relaxed) {
                 let mut had_event = false;
-                for dev in &mut devices {
+                for (dev, pointer) in &mut devices {
                     match dev.fetch_events() {
                         Ok(events) => {
                             for ev in events {
                                 had_event = true;
-                                match ev.destructure() {
-                                    evdev::EventSummary::Key(_, code, value) => {
-                                        let btn = match code {
-                                            evdev::KeyCode::BTN_LEFT => Some(MouseButton::Left),
-                                            evdev::KeyCode::BTN_RIGHT => Some(MouseButton::Right),
-                                            evdev::KeyCode::BTN_MIDDLE => Some(MouseButton::Middle),
-                                            _ => None,
-                                        };
-                                        if let Some(btn) = btn {
-                                            let msg = if value > 0 {
-                                                GlobalInput::MouseDown(btn)
-                                            } else {
-                                                GlobalInput::MouseUp(btn)
-                                            };
-                                            let _ = tx.send(msg);
-                                        }
-                                    }
-                                    evdev::EventSummary::RelativeAxis(
-                                        _,
-                                        evdev::RelativeAxisCode::REL_WHEEL,
-                                        value,
-                                    ) => {
-                                        if value != 0 {
-                                            let _ = tx.send(GlobalInput::Scroll {
-                                                delta_x: 0.0,
-                                                delta_y: value as f32,
-                                            });
-                                        }
-                                    }
-                                    _ => {}
+                                if let Some(input) = pointer.input(ev, keyboard_ctrl) {
+                                    let _ = tx.send(input);
                                 }
                             }
                         }
@@ -273,6 +303,7 @@ struct HyprOverlayApp {
     scale_factor: i32,
     configured: bool,
     exit: bool,
+    output: Option<wl_output::WlOutput>,
     output_offset: Option<(i32, i32)>,
 }
 
@@ -313,6 +344,7 @@ impl CompositorHandler for HyprOverlayApp {
         surface: &wl_surface::WlSurface,
         output: &wl_output::WlOutput,
     ) {
+        self.output = Some(output.clone());
         if let Some(info) = self.output_state.info(output) {
             self.output_offset = info.logical_position;
             self.scale_factor = info.scale_factor.max(1);
@@ -331,8 +363,12 @@ impl CompositorHandler for HyprOverlayApp {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        output: &wl_output::WlOutput,
     ) {
+        if self.output.as_ref() == Some(output) {
+            self.output = None;
+            self.output_offset = None;
+        }
     }
 }
 
@@ -355,8 +391,8 @@ impl OutputHandler for HyprOverlayApp {
         _qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        if let Some(info) = self.output_state.info(&output)
-            && self.output_offset.is_some()
+        if self.output.as_ref() == Some(&output)
+            && let Some(info) = self.output_state.info(&output)
         {
             self.output_offset = info.logical_position;
         }
@@ -406,9 +442,10 @@ delegate_output!(HyprOverlayApp);
 delegate_layer!(HyprOverlayApp);
 delegate_registry!(HyprOverlayApp);
 
-pub fn run(mut config: AppConfig, config_path: Option<PathBuf>) -> Result<(), String> {
-    let conn = Connection::connect_to_env()
-        .map_err(|e| format!("无法连接到 Wayland 合成器（请确认在 Hyprland/Wayland 会话下运行）: {e}"))?;
+pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<(), String> {
+    let conn = Connection::connect_to_env().map_err(|e| {
+        format!("无法连接到 Wayland 合成器（请确认在 Hyprland/Wayland 会话下运行）: {e}")
+    })?;
     let (globals, mut event_queue) = registry_queue_init::<HyprOverlayApp>(&conn)
         .map_err(|e| format!("初始化 Wayland Registry 失败: {e}"))?;
     let qh = event_queue.handle();
@@ -422,8 +459,8 @@ pub fn run(mut config: AppConfig, config_path: Option<PathBuf>) -> Result<(), St
 
     let wl_surface = compositor_state.create_surface(&qh);
     // 关键：绑定空 wl_region 实现 100% 鼠标穿透，绝不拦截任何底层窗口点击
-    let empty_region = Region::new(&compositor_state)
-        .map_err(|e| format!("创建空 wl_region 失败: {e}"))?;
+    let empty_region =
+        Region::new(&compositor_state).map_err(|e| format!("创建空 wl_region 失败: {e}"))?;
     wl_surface.set_input_region(Some(empty_region.wl_region()));
 
     let layer = layer_shell.create_layer_surface(
@@ -449,6 +486,7 @@ pub fn run(mut config: AppConfig, config_path: Option<PathBuf>) -> Result<(), St
         scale_factor: 1,
         configured: false,
         exit: false,
+        output: None,
         output_offset: None,
     };
 
@@ -464,7 +502,9 @@ pub fn run(mut config: AppConfig, config_path: Option<PathBuf>) -> Result<(), St
 
     // 再次提交空输入区域确保在 configure 后仍严格穿透
     if let Ok(empty) = Region::new(&app.compositor_state) {
-        app.layer.wl_surface().set_input_region(Some(empty.wl_region()));
+        app.layer
+            .wl_surface()
+            .set_input_region(Some(empty.wl_region()));
     }
     app.layer
         .wl_surface()
@@ -527,7 +567,7 @@ pub fn run(mut config: AppConfig, config_path: Option<PathBuf>) -> Result<(), St
     let stop_flag = Arc::new(AtomicBool::new(false));
     spawn_evdev_listener(ev_tx, Arc::clone(&stop_flag));
 
-    let tray = TrayController::try_new(world.coat, world.dot_mode);
+    let tray = TrayController::try_new(world.coat, world.dot_mode, world.params.cat_scale);
     let mut last_tick = Instant::now();
     let mut last_size = (phys_w, phys_h, app.scale_factor);
 
@@ -535,13 +575,40 @@ pub fn run(mut config: AppConfig, config_path: Option<PathBuf>) -> Result<(), St
 
     while !app.exit {
         let frame_start = Instant::now();
-        let _ = event_queue.dispatch_pending(&mut app);
+        // dispatch_pending 只分派已读取的事件。非阻塞读取可及时响应显示器尺寸和缩放变化。
+        if let Some(guard) = event_queue.prepare_read()
+            && let Err(err) = guard.read()
+            && !matches!(&err, WaylandError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            warn!(%err, "读取 Wayland 事件失败");
+            break;
+        }
+        if let Err(err) = event_queue.dispatch_pending(&mut app) {
+            warn!(%err, "分派 Wayland 事件失败");
+            break;
+        }
         let _ = conn.flush();
+
+        world.set_bounds(app.width as f32, app.height as f32);
+        if let Some(ipc) = hypr_ipc.as_mut()
+            && let Some((x, y)) = ipc.query_local_cursor(app.output_offset)
+        {
+            world.push_input(GlobalInput::PointerMove { x, y });
+        }
+        while let Ok(input) = ev_rx.try_recv() {
+            world.push_input(input);
+        }
 
         // 处理托盘菜单事件
         for cmd in tray.poll_commands() {
             match cmd {
                 TrayCommand::ToggleCat => world.show_cat = !world.show_cat,
+                TrayCommand::Preview(input) => world.push_input(input),
+                TrayCommand::SetScale(scale) => {
+                    let active = config.set_scale(scale, &mut config_path);
+                    world.set_scale(active);
+                    tray.set_active_scale(active);
+                }
                 TrayCommand::SetDotMode(mode) => {
                     world.dot_mode = mode;
                     tray.set_active_dot_mode(mode);
@@ -554,16 +621,20 @@ pub fn run(mut config: AppConfig, config_path: Option<PathBuf>) -> Result<(), St
                     info!(coat = coat.id(), "切换猫咪皮肤");
                 }
                 TrayCommand::ReloadConfig => {
-                    let (reloaded, _) = AppConfig::load(config_path.as_deref());
+                    let (reloaded, path) = AppConfig::load(config_path.as_deref());
+                    config_path = path;
                     config = reloaded;
                     world.params = config.to_physics_params();
+                    world.set_scale(world.params.cat_scale);
                     world.show_cat = config.display.show_cat;
                     world.dot_mode = config.resolved_dot_mode();
                     world.coat = config.resolved_coat();
                     dot_style = config.to_dot_style();
+                    let base_dir = config_path.as_deref().and_then(Path::parent);
                     renderer.reload_skin(config.load_skin(base_dir));
                     tray.set_active_coat(world.coat);
                     tray.set_active_dot_mode(world.dot_mode);
+                    tray.set_active_scale(world.params.cat_scale);
                 }
                 TrayCommand::Quit => app.exit = true,
             }
@@ -578,18 +649,6 @@ pub fn run(mut config: AppConfig, config_path: Option<PathBuf>) -> Result<(), St
         if (cur_phys_w, cur_phys_h, app.scale_factor) != last_size {
             last_size = (cur_phys_w, cur_phys_h, app.scale_factor);
             renderer.resize(cur_phys_w, cur_phys_h, app.scale_factor as f32);
-        }
-
-        // 从 Hyprland Socket 查询精确逻辑光标坐标
-        if let Some(ipc) = hypr_ipc.as_mut()
-            && let Some((x, y)) = ipc.query_local_cursor(app.output_offset)
-        {
-            world.push_input(GlobalInput::PointerMove { x, y });
-        }
-
-        // 排空来自 evdev 线程的全局按键/滚轮事件
-        while let Ok(input) = ev_rx.try_recv() {
-            world.push_input(input);
         }
 
         let now = Instant::now();
@@ -607,7 +666,8 @@ pub fn run(mut config: AppConfig, config_path: Option<PathBuf>) -> Result<(), St
             Err(err) => warn!(%err, "渲染帧出错"),
         }
 
-        let target_frame = Duration::from_secs_f64(1.0 / config.display.fps_limit.clamp(15, 240) as f64);
+        let target_frame =
+            Duration::from_secs_f64(1.0 / config.display.fps_limit.clamp(15, 240) as f64);
         if let Some(remain) = target_frame.checked_sub(frame_start.elapsed()) {
             std::thread::sleep(remain);
         }
@@ -620,6 +680,53 @@ pub fn run(mut config: AppConfig, config_path: Option<PathBuf>) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evdev_ignores_repeats_and_maps_horizontal_scrolling() {
+        use evdev::{KeyCode, KeyEvent, RelativeAxisCode, RelativeAxisEvent};
+        let mut pointer = EvdevPointer::default();
+        let key = |code, v| KeyEvent::new(code, v).into();
+        let wheel = RelativeAxisEvent::new(RelativeAxisCode::REL_HWHEEL, -1);
+        assert_eq!(pointer.input(key(KeyCode::BTN_EXTRA, 1), || false), None);
+        assert_eq!(pointer.input(key(KeyCode::KEY_LEFTCTRL, 1), || false), None);
+        assert_eq!(pointer.input(wheel.into(), || false), None);
+        assert_eq!(
+            pointer.input(key(KeyCode::BTN_LEFT, 1), || false),
+            Some(GlobalInput::MouseDown(MouseButton::Right))
+        );
+        assert_eq!(pointer.input(key(KeyCode::BTN_LEFT, 2), || false), None);
+        assert_eq!(pointer.input(key(KeyCode::KEY_LEFTCTRL, 0), || false), None);
+        assert_eq!(
+            pointer.input(key(KeyCode::BTN_LEFT, 0), || false),
+            Some(GlobalInput::MouseUp(MouseButton::Right))
+        );
+        assert_eq!(
+            pointer.input(wheel.into(), || false),
+            Some(GlobalInput::Scroll {
+                delta_x: -NOTCH,
+                delta_y: 0.0
+            })
+        );
+    }
+
+    #[test]
+    fn separate_keyboard_only_queried_for_ctrl_sensitive_events() {
+        use evdev::{KeyCode, KeyEvent, RelativeAxisCode, RelativeAxisEvent};
+        let mut pointer = EvdevPointer::default();
+        let left = |v| KeyEvent::new(KeyCode::BTN_LEFT, v).into();
+        assert_eq!(
+            pointer.input(left(1), || true),
+            Some(GlobalInput::MouseDown(MouseButton::Right))
+        );
+        assert_eq!(
+            pointer.input(left(0), || unreachable!()),
+            Some(GlobalInput::MouseUp(MouseButton::Right))
+        );
+        let wheel = RelativeAxisEvent::new(RelativeAxisCode::REL_WHEEL, 1);
+        assert_eq!(pointer.input(wheel.into(), || true), None);
+        let motion = RelativeAxisEvent::new(RelativeAxisCode::REL_X, 1);
+        assert_eq!(pointer.input(motion.into(), || unreachable!()), None);
+    }
 
     #[test]
     fn parses_hyprland_cursorpos_response() {

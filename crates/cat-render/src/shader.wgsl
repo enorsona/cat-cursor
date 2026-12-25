@@ -107,7 +107,7 @@ fn vs_dot(@builtin(vertex_index) vid: u32) -> DotVsOut {
         vec2<f32>(-1.0,  1.0),
         vec2<f32>( 1.0,  1.0),
     );
-    let half_extent = dot.radius + dot.stroke_width + 6.0;
+    let half_extent = select(dot.radius, dot.radius * 1.875, dot.style_mode == 1u) + dot.stroke_width + 2.0;
     let local = corners[vid] * half_extent;
     let pos_logical = dot.center_logical + local;
 
@@ -124,13 +124,13 @@ fn fs_dot(in: DotVsOut) -> @location(0) vec4<f32> {
 
     // 模式 1：cat-cursor-xi 柔和三层同心定位球（落后时淡入，不刺眼）
     if dot.style_mode == 1u {
-        let r_outer = dot.radius * 1.85;
-        let r_mid = dot.radius * 1.45;
-        let r_inner = dot.radius * 1.05;
-        let c1 = (1.0 - smoothstep(r_outer - aa, r_outer + aa, dist)) * 0.12;
-        let c2 = (1.0 - smoothstep(r_mid - aa, r_mid + aa, dist)) * 0.20;
-        let c3 = (1.0 - smoothstep(r_inner - aa, r_inner + aa, dist)) * 0.36;
-        let a = clamp((c1 + c2 + c3) * dot.alpha, 0.0, 1.0);
+        let r_outer = dot.radius * 1.875;
+        let r_mid = dot.radius * 1.5;
+        let r_inner = dot.radius * 1.125;
+        let c1 = (1.0 - smoothstep(r_outer - aa, r_outer + aa, dist)) * 0.10 * dot.alpha;
+        let c2 = (1.0 - smoothstep(r_mid - aa, r_mid + aa, dist)) * 0.18 * dot.alpha;
+        let c3 = (1.0 - smoothstep(r_inner - aa, r_inner + aa, dist)) * 0.32 * dot.alpha;
+        let a = 1.0 - (1.0 - c1) * (1.0 - c2) * (1.0 - c3);
         if a <= 0.002 {
             discard;
         }
@@ -143,13 +143,19 @@ fn fs_dot(in: DotVsOut) -> @location(0) vec4<f32> {
 
     // 模式 2：点击地面柔和扩散涟漪环
     if dot.style_mode == 2u {
-        let ring_dist = abs(dist - dot.radius);
-        let ring = 1.0 - smoothstep(dot.stroke_width - aa, dot.stroke_width + aa, ring_dist);
-        let a = clamp(ring * dot.alpha, 0.0, 1.0);
+        // Project the impact onto the same 22° floor as the paws.
+        let ground = in.local_logical / vec2<f32>(1.0, 0.3746066);
+        let d = length(ground);
+        let slope = max(length(ground / vec2<f32>(1.0, 0.3746066)) / max(d, 0.001), 1.0);
+        let sd = (d - dot.radius) / slope;
+        let edge = dot.stroke_width * 0.5;
+        let ring = 1.0 - smoothstep(edge - aa, edge + aa, abs(sd));
+        let fill = (1.0 - smoothstep(-aa, aa, sd)) * (1.0 - ring) * dot.fill_rgba.a;
+        let a = (fill + ring) * dot.alpha;
         if a <= 0.002 {
             discard;
         }
-        let col = dot.fill_rgba.rgb;
+        let col = (dot.fill_rgba.rgb * fill + dot.stroke_rgba.rgb * ring) / (fill + ring);
         if dot.premultiplied != 0u {
             return vec4<f32>(col * a, a);
         }
