@@ -22,6 +22,11 @@ pub fn run(config: AppConfig, config_path: Option<PathBuf>) -> Result<(), String
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         let _ = (config, config_path);
-        Err("当前目标平台暂未受支持".to_string())
+        Err(cat_core::tr!(
+            "当前目标平台暂未受支持",
+            "このプラットフォームはサポートされていません",
+            "This platform is not supported"
+        )
+        .to_owned())
     }
 }

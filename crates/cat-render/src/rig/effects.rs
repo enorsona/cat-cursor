@@ -2,6 +2,7 @@
 //! sleeping letters and hearts stay upright in screen space.
 use super::*;
 use cat_core::CatCoat;
+use cat_core::i18n::{Locale, current_locale};
 use tiny_skia::{
     BlendMode, Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Stroke, Transform,
 };
@@ -449,7 +450,7 @@ fn face(brush: &mut Brush, layer: &Surface, b: &Skeleton, p: &Pose, coat: CatCoa
     }
 }
 
-fn bubble(brush: &mut Brush, head: Vec2, p: &Pose) {
+fn bubble(brush: &mut Brush, head: Vec2, p: &Pose, locale: Locale) {
     brush.alpha = p.fx.meow;
     let size = (0.65 + 0.35 * p.fx.loud) * PIXELS * p.fx.meow.sqrt();
     let center = head + vec2(-24., -55.) * PIXELS;
@@ -462,24 +463,83 @@ fn bubble(brush: &mut Brush, head: Vec2, p: &Pose) {
         brush.path(&shape, [255; 3], 0., true);
         brush.path(&shape, [10; 3], 1.6, true);
     }
-    let point = |x: f32, y: f32| center + vec2(x, y + 0.6 * (p.fx.boil + x).sin()) * size;
-    for path in [
-        &[(-26., 5.), (-26., -5.), (-22., 1.), (-18., -5.), (-18., 5.)][..],
-        &[(-7., -5.), (-13., -5.), (-13., 5.), (-7., 5.)],
-        &[(-13., 0.), (-8., 0.)],
-        &[(9., -5.), (11., 5.), (14., -1.), (17., 5.), (20., -5.)],
-        &[(25., -5.), (24., 1.)],
-        &[(24., 4.), (24., 4.3)],
-    ] {
+    // Use the same hand-drawn lettering on systems without CJK fonts.
+    // Keep the strokes of 喵 aligned as the lettering bobs.
+    let paths: &[&[(f32, f32)]] = match locale {
+        Locale::Zh => &[
+            &[
+                (-22., -3.5),
+                (-17.5, -3.5),
+                (-17.5, 4.),
+                (-22., 4.),
+                (-22., -3.5),
+            ],
+            &[(-14.8, -5.4), (-1.5, -5.4)],
+            &[(-11.4, -7.5), (-11., -3.4)],
+            &[(-5., -7.5), (-5.5, -3.4)],
+            &[
+                (-14., -1.2),
+                (-2.5, -1.2),
+                (-2.5, 7.),
+                (-14., 7.),
+                (-14., -1.2),
+            ],
+            &[(-8.2, -1.2), (-8.2, 7.)],
+            &[(-14., 2.9), (-2.5, 2.9)],
+            &[
+                (1., 1.),
+                (3., -0.8),
+                (5., -1.2),
+                (9., 1.2),
+                (11., 0.9),
+                (13., -1.),
+            ],
+            &[(20., -5.5), (19., 1.)],
+            &[(19., 5.), (19., 5.4)],
+        ],
+        Locale::Ja => &[
+            &[(-23., -3.8), (-15., -4.2)],
+            &[(-25., 4.), (-13., 3.5)],
+            &[(-9., 0.), (2., -2.), (-1., 2.)],
+            &[(-6., -4.), (-3., 6.)],
+            &[(7., 0.), (18., -0.5)],
+            &[(25., -5.), (24., 1.)],
+            &[(24., 4.), (24., 4.3)],
+        ],
+        Locale::En => &[
+            &[(-26., 5.), (-26., -5.), (-22., 1.), (-18., -5.), (-18., 5.)],
+            &[(-7., -5.), (-13., -5.), (-13., 5.), (-7., 5.)],
+            &[(-13., 0.), (-8., 0.)],
+            &[(9., -5.), (11., 5.), (14., -1.), (17., 5.), (20., -5.)],
+            &[(25., -5.), (24., 1.)],
+            &[(24., 4.), (24., 4.3)],
+        ],
+    };
+    let point = |x: f32, y: f32| {
+        let phase = if locale == Locale::Zh {
+            x.max(0.) * 0.3
+        } else {
+            x
+        };
+        center + vec2(x, y + 0.6 * (p.fx.boil + phase).sin()) * size
+    };
+    let width = if locale == Locale::Zh {
+        1.55 * size / PIXELS
+    } else {
+        2.
+    };
+    for path in paths {
         let pts: Vec<_> = path.iter().map(|&(x, y)| point(x, y)).collect();
-        brush.path(&pts, [8; 3], 2., false);
+        brush.path(&pts, [8; 3], width, false);
     }
-    brush.path(
-        &ring::<20>(|t| point(1., 0.) + circle(t) * vec2(4.5, 5.) * size),
-        [8; 3],
-        2.,
-        true,
-    );
+    if locale == Locale::En {
+        brush.path(
+            &ring::<20>(|t| point(1., 0.) + circle(t) * vec2(4.5, 5.) * size),
+            [8; 3],
+            2.,
+            true,
+        );
+    }
 }
 
 pub(super) fn draw(pm: &mut Pixmap, layer: &Surface, b: &Skeleton, p: &Pose, coat: CatCoat) {
@@ -562,7 +622,7 @@ pub(super) fn draw(pm: &mut Pixmap, layer: &Surface, b: &Skeleton, p: &Pose, coa
         }
     }
     if fx.meow > 0.01 {
-        bubble(&mut brush, head, p);
+        bubble(&mut brush, head, p, current_locale());
     }
     let flash = fx.impact_l.max(fx.impact_r);
     if flash > 0.01 {
@@ -590,6 +650,30 @@ pub(super) fn draw(pm: &mut Pixmap, layer: &Surface, b: &Skeleton, p: &Pose, coa
 mod tests {
     use super::*;
     use cat_core::{CatWorld, PhysicsParams};
+
+    #[test]
+    fn translated_meows_fit_inside_the_same_bubble() {
+        let mut state = CatWorld::new(PhysicsParams::default()).snapshot();
+        state.action = CatAction::Meow;
+        state.action_progress = 0.45;
+        let pose = sample(&state);
+        let frames = [Locale::Zh, Locale::Ja, Locale::En].map(|locale| {
+            let mut pm = Pixmap::new(264, 208).unwrap();
+            let mut brush = Brush {
+                pm: &mut pm,
+                alpha: 1.,
+                behind: false,
+            };
+            bubble(&mut brush, vec2(182., 180.), &pose, locale);
+            pm
+        });
+        for i in 0..3 {
+            let a = frames[i].pixels();
+            let b = frames[(i + 1) % 3].pixels();
+            assert!(a.iter().zip(b).all(|(a, b)| a.alpha() == b.alpha()));
+            assert!(a.iter().zip(b).filter(|(a, b)| a != b).count() > 500);
+        }
+    }
 
     #[test]
     fn maine_pupils_follow_and_dilate_without_moving_the_lids() {

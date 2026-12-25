@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cat_core::{CatWorld, GlobalInput};
+use cat_core::{CatWorld, GlobalInput, tr, tr_format};
 use cat_render::{CatRenderer, DotStyle, SkinSource};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use tracing::{info, warn};
@@ -88,7 +88,7 @@ impl WinMacApp {
         if let Some(tray) = self.tray.as_ref() {
             tray.set_active_coat(self.world.coat);
             tray.set_active_dot_mode(self.world.dot_mode);
-            tray.set_active_scale(self.world.params.cat_scale);
+            tray.set_active_language(self.config.display.language, self.world.params.cat_scale);
         }
     }
 
@@ -186,14 +186,22 @@ impl ApplicationHandler for WinMacApp {
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
-                warn!(%err, "创建透明悬浮窗口失败");
+                warn!(%err, "{}", tr!(
+                    "创建透明悬浮窗口失败",
+                    "透明なオーバーレイウィンドウを作成できませんでした",
+                    "Could not create the transparent overlay window",
+                ));
                 event_loop.exit();
                 return;
             }
         };
 
         if let Err(err) = window.set_cursor_hittest(false) {
-            warn!(%err, "set_cursor_hittest(false) 调用失败");
+            warn!(%err, "{}", tr!(
+                "set_cursor_hittest(false) 调用失败",
+                "set_cursor_hittest(false) の呼び出しに失敗しました",
+                "The call to set_cursor_hittest(false) failed",
+            ));
         }
 
         self.scale_factor = window.scale_factor() as f32;
@@ -222,7 +230,11 @@ impl ApplicationHandler for WinMacApp {
         let surface = match instance.create_surface(Arc::clone(&window)) {
             Ok(s) => s,
             Err(err) => {
-                warn!(%err, "创建 wgpu 表面失败");
+                warn!(%err, "{}", tr!(
+                    "创建 wgpu 表面失败",
+                    "wgpu サーフェスを作成できませんでした",
+                    "Could not create the wgpu surface",
+                ));
                 event_loop.exit();
                 return;
             }
@@ -241,7 +253,11 @@ impl ApplicationHandler for WinMacApp {
         ) {
             Ok(renderer) => self.renderer = Some(renderer),
             Err(err) => {
-                warn!(%err, "初始化渲染器失败");
+                warn!(%err, "{}", tr!(
+                    "初始化渲染器失败",
+                    "レンダラーを初期化できませんでした",
+                    "Could not initialize the renderer",
+                ));
                 event_loop.exit();
                 return;
             }
@@ -251,6 +267,7 @@ impl ApplicationHandler for WinMacApp {
             self.world.coat,
             self.world.dot_mode,
             self.world.params.cat_scale,
+            self.config.display.language,
         ));
         self.window = Some(window);
         self.last_tick = Instant::now();
@@ -258,7 +275,12 @@ impl ApplicationHandler for WinMacApp {
             width = inner.width,
             height = inner.height,
             scale = self.scale_factor,
-            "cat-cursor 透明置顶穿透窗口已启动"
+            "{}",
+            tr!(
+                "cat-cursor 透明置顶穿透窗口已启动",
+                "cat-cursor のクリックを透過する最前面ウィンドウを表示しました",
+                "Opened the always-on-top, click-through cat-cursor overlay"
+            )
         );
     }
 
@@ -311,6 +333,12 @@ impl ApplicationHandler for WinMacApp {
                     match cmd {
                         TrayCommand::ToggleCat => self.world.show_cat = !self.world.show_cat,
                         TrayCommand::Preview(input) => self.world.push_input(input),
+                        TrayCommand::SetLanguage(language) => {
+                            self.config.set_language(language, &mut self.config_path);
+                            if let Some(tray) = &self.tray {
+                                tray.set_active_language(language, self.world.params.cat_scale);
+                            }
+                        }
                         TrayCommand::SetScale(scale) => {
                             let active = self.config.set_scale(scale, &mut self.config_path);
                             self.world.set_scale(active);
@@ -323,7 +351,15 @@ impl ApplicationHandler for WinMacApp {
                             if let Some(tray) = self.tray.as_ref() {
                                 tray.set_active_dot_mode(mode);
                             }
-                            info!(?mode, "切换定位圆点模式");
+                            info!(
+                                ?mode,
+                                "{}",
+                                tr!(
+                                    "切换定位圆点模式",
+                                    "カーソルマーカーの表示方法を変更しました",
+                                    "Changed the cursor marker mode"
+                                )
+                            );
                         }
                         TrayCommand::SetCoat(coat) => {
                             self.world.coat = coat;
@@ -333,7 +369,15 @@ impl ApplicationHandler for WinMacApp {
                             if let Some(tray) = self.tray.as_ref() {
                                 tray.set_active_coat(coat);
                             }
-                            info!(coat = coat.id(), "切换猫咪皮肤");
+                            info!(
+                                coat = coat.id(),
+                                "{}",
+                                tr!(
+                                    "切换猫咪皮肤",
+                                    "猫の種類を変更しました",
+                                    "Changed the cat’s coat"
+                                )
+                            );
                         }
                         TrayCommand::ReloadConfig => self.reload_config(),
                         TrayCommand::Quit => {
@@ -359,7 +403,13 @@ impl ApplicationHandler for WinMacApp {
                             }
                         }
                         Err(wgpu::SurfaceError::Timeout) => {}
-                        Err(err) => warn!(%err, "渲染帧异常"),
+                        Err(err) => {
+                            warn!(%err, "{}", tr!(
+                                "渲染帧异常",
+                                "フレームを描画できませんでした",
+                                "Could not render the frame",
+                            ))
+                        }
                     }
                 }
             }
@@ -389,19 +439,27 @@ pub fn run(config: AppConfig, config_path: Option<PathBuf>) -> Result<(), String
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
         builder.with_activation_policy(ActivationPolicy::Accessory);
     }
-    let event_loop = builder
-        .build()
-        .map_err(|e| format!("创建事件循环失败: {e}"))?;
+    let event_loop = builder.build().map_err(|e| {
+        tr_format!(
+            "创建事件循环失败: {e}",
+            "イベントループを作成できませんでした: {e}",
+            "Could not create the event loop: {e}"
+        )
+    })?;
     let mut app = WinMacApp::new(config, config_path);
-    event_loop
-        .run_app(&mut app)
-        .map_err(|e| format!("运行事件循环失败: {e}"))
+    event_loop.run_app(&mut app).map_err(|e| {
+        tr_format!(
+            "运行事件循环失败: {e}",
+            "イベントループを実行できませんでした: {e}",
+            "Could not run the event loop: {e}"
+        )
+    })
 }
 
 #[cfg(target_os = "windows")]
 mod windows_native {
     use crate::platform::mouse::{self, Buttons, NOTCH};
-    use cat_core::{GlobalInput, MouseButton};
+    use cat_core::{GlobalInput, MouseButton, tr};
     use crossbeam_channel::Sender;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use tracing::{info, warn};
@@ -444,7 +502,14 @@ mod windows_native {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
-        info!("Windows 扩展样式已设置（WS_EX_TOOLWINDOW + 置顶穿透）");
+        info!(
+            "{}",
+            tr!(
+                "Windows 扩展样式已设置（WS_EX_TOOLWINDOW + 置顶穿透）",
+                "Windows の拡張スタイルを設定しました（WS_EX_TOOLWINDOW、最前面表示、クリック透過）",
+                "Applied Windows extended styles (WS_EX_TOOLWINDOW, always on top, click-through)"
+            )
+        );
     }
 
     pub fn query_cursor_physical() -> Option<(f32, f32)> {
@@ -494,7 +559,15 @@ mod windows_native {
                     _ => {}
                 });
                 if let Err(err) = res {
-                    warn!(?err, "rdev::listen 退出，已保留 GetCursorPos 光标同步");
+                    warn!(
+                        ?err,
+                        "{}",
+                        tr!(
+                            "rdev::listen 退出，已保留 GetCursorPos 光标同步",
+                            "rdev::listen が終了しました。GetCursorPos でカーソルの追跡を続けます",
+                            "rdev::listen stopped. Cursor tracking continues with GetCursorPos"
+                        )
+                    );
                 }
             })
             .ok();
@@ -525,7 +598,7 @@ mod macos_native {
     use std::ptr::NonNull;
 
     use block2::RcBlock;
-    use cat_core::{GlobalInput, MouseButton};
+    use cat_core::{GlobalInput, MouseButton, tr};
     use crossbeam_channel::Sender;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
@@ -571,7 +644,14 @@ mod macos_native {
                     | NSWindowCollectionBehavior::Stationary
                     | NSWindowCollectionBehavior::IgnoresCycle,
             );
-            info!("macOS NSWindow 已启用跨 Space / 全屏置顶与完全鼠标穿透");
+            info!(
+                "{}",
+                tr!(
+                    "macOS NSWindow 已启用跨 Space / 全屏置顶与完全鼠标穿透",
+                    "macOS の全デスクトップとフルスクリーンで NSWindow の最前面表示とクリック透過を有効にしました",
+                    "Enabled an always-on-top, click-through NSWindow across macOS Spaces and full-screen apps"
+                )
+            );
         }
     }
 
@@ -660,7 +740,14 @@ mod macos_native {
 
             let token = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block);
             if token.is_some() {
-                info!("macOS 全局鼠标点击与滚轮监听已注册");
+                info!(
+                    "{}",
+                    tr!(
+                        "macOS 全局鼠标点击与滚轮监听已注册",
+                        "macOS でグローバルなマウスクリックとスクロールの監視を開始しました",
+                        "Registered global mouse click and scroll events on macOS"
+                    )
+                );
             }
             Self { token }
         }

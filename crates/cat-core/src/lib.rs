@@ -1,4 +1,5 @@
 mod controller;
+pub mod i18n;
 pub mod input;
 mod motion;
 mod shake;

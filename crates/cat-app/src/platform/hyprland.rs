@@ -8,7 +8,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use cat_core::{CatWorld, GlobalInput, MouseButton};
+use cat_core::{CatWorld, GlobalInput, MouseButton, tr, tr_format};
 use cat_render::{CatRenderer, DotStyle, SkinSource};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use raw_window_handle::{
@@ -69,17 +69,32 @@ struct HyprlandIpc {
 
 impl HyprlandIpc {
     fn from_env() -> Result<Self, String> {
-        let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
-            .map_err(|_| "未设置 XDG_RUNTIME_DIR 环境变量".to_string())?;
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").map_err(|_| {
+            tr!(
+                "未设置 XDG_RUNTIME_DIR 环境变量",
+                "環境変数 XDG_RUNTIME_DIR が設定されていません",
+                "XDG_RUNTIME_DIR is not set"
+            )
+            .to_owned()
+        })?;
         let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").map_err(|_| {
-            "未检测到 HYPRLAND_INSTANCE_SIGNATURE，当前会话可能不是 Hyprland".to_string()
+            tr!(
+                "未检测到 HYPRLAND_INSTANCE_SIGNATURE，当前会话可能不是 Hyprland",
+                "HYPRLAND_INSTANCE_SIGNATURE が見つかりません。Hyprland セッションで実行しているか確認してください",
+                "HYPRLAND_INSTANCE_SIGNATURE is missing. Check that Hyprland is running",
+            ).to_owned()
         })?;
         let socket_path = PathBuf::from(runtime_dir)
             .join("hypr")
             .join(sig)
             .join(".socket.sock");
         if !socket_path.exists() {
-            return Err(format!("未找到 Hyprland Socket: {}", socket_path.display()));
+            return Err(tr_format!(
+                "未找到 Hyprland Socket: {}",
+                "Hyprland のソケットが見つかりません: {}",
+                "Hyprland socket not found: {}",
+                socket_path.display()
+            ));
         }
         let mut ipc = Self {
             socket_path,
@@ -92,17 +107,30 @@ impl HyprlandIpc {
 
     /// Hyprland socket1 采用短连接请求-响应模式，每次独立连接避免状态滞后或坐标漂移
     fn query(&self, command: &str) -> Result<String, String> {
-        let mut stream = UnixStream::connect(&self.socket_path)
-            .map_err(|e| format!("连接 Hyprland Socket 失败: {e}"))?;
+        let mut stream = UnixStream::connect(&self.socket_path).map_err(|e| {
+            tr_format!(
+                "连接 Hyprland Socket 失败: {e}",
+                "Hyprland のソケットに接続できませんでした: {e}",
+                "Could not connect to the Hyprland socket: {e}"
+            )
+        })?;
         let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
-        stream
-            .write_all(command.as_bytes())
-            .map_err(|e| format!("发送 Hyprland 命令失败: {e}"))?;
+        stream.write_all(command.as_bytes()).map_err(|e| {
+            tr_format!(
+                "发送 Hyprland 命令失败: {e}",
+                "Hyprland にコマンドを送信できませんでした: {e}",
+                "Could not send the Hyprland command: {e}"
+            )
+        })?;
         let mut resp = String::new();
-        stream
-            .read_to_string(&mut resp)
-            .map_err(|e| format!("读取 Hyprland 响应失败: {e}"))?;
+        stream.read_to_string(&mut resp).map_err(|e| {
+            tr_format!(
+                "读取 Hyprland 响应失败: {e}",
+                "Hyprland の応答を読み取れませんでした: {e}",
+                "Could not read the Hyprland response: {e}"
+            )
+        })?;
         Ok(resp)
     }
 
@@ -111,12 +139,32 @@ impl HyprlandIpc {
         match self.query("j/monitors") {
             Ok(json) => match serde_json::from_str::<Vec<HyprMonitor>>(&json) {
                 Ok(mons) => {
-                    debug!(count = mons.len(), "已刷新 Hyprland 显示器拓扑");
+                    debug!(
+                        count = mons.len(),
+                        "{}",
+                        tr!(
+                            "已刷新 Hyprland 显示器拓扑",
+                            "Hyprland のモニター配置を更新しました",
+                            "Updated the Hyprland monitor layout"
+                        )
+                    );
                     self.monitors = mons;
                 }
-                Err(err) => warn!(%err, "解析 j/monitors JSON 失败"),
+                Err(err) => {
+                    warn!(%err, "{}", tr!(
+                        "解析 j/monitors JSON 失败",
+                        "j/monitors の JSON を解析できませんでした",
+                        "Could not parse the JSON from j/monitors",
+                    ))
+                }
             },
-            Err(err) => warn!(%err, "查询 j/monitors 失败"),
+            Err(err) => {
+                warn!(%err, "{}", tr!(
+                    "查询 j/monitors 失败",
+                    "j/monitors の取得に失敗しました",
+                    "The j/monitors query failed",
+                ))
+            }
         }
     }
 
@@ -216,7 +264,11 @@ fn spawn_evdev_listener(tx: Sender<GlobalInput>, stop_flag: Arc<AtomicBool>) {
                     .is_some_and(|keys| keys.contains(evdev::KeyCode::BTN_LEFT))
                 {
                     if let Err(err) = dev.set_nonblocking(true) {
-                        debug!(%err, "设置 evdev 非阻塞失败");
+                        debug!(%err, "{}", tr!(
+                            "设置 evdev 非阻塞失败",
+                            "evdev にノンブロッキングモードを設定できませんでした",
+                            "Could not set evdev to nonblocking mode",
+                        ));
                     }
                     devices.push((dev, EvdevPointer::default()));
                 } else if dev.supported_keys().is_some_and(|keys| {
@@ -243,19 +295,31 @@ fn spawn_evdev_listener(tx: Sender<GlobalInput>, stop_flag: Arc<AtomicBool>) {
                     }
                 }
                 if perm_denied {
-                    warn!(
-                        "无 /dev/input 读取权限，已降级为仅追踪鼠标坐标（无点击/滚轮反馈）。\
-                         如需完整交互请执行: sudo usermod -aG input $USER 并重新登录。"
-                    );
+                    warn!("{}", tr!(
+                        "无 /dev/input 读取权限，目前仅跟随光标，不响应点击或滚轮。\
+                         如需完整交互，请执行 sudo usermod -aG input $USER 并重新登录。",
+                        "/dev/input の読み取り権限がないため、カーソル位置のみを追跡します。\
+                         クリックとスクロールを有効にするには sudo usermod -aG input $USER を実行し、再ログインしてください。",
+                        "No read access to /dev/input. Only cursor movement is available. \
+                         To enable clicks and scrolling, run sudo usermod -aG input $USER and log in again.",
+                    ));
                 } else {
-                    warn!("未检测到支持 BTN_LEFT 的 evdev 输入设备，已降级为仅坐标追踪。");
+                    warn!("{}", tr!(
+                        "未检测到支持 BTN_LEFT 的 evdev 输入设备，已降级为仅坐标追踪。",
+                        "BTN_LEFT に対応する evdev デバイスが見つかりません。カーソル位置のみを追跡します。",
+                        "No evdev device supports BTN_LEFT. Tracking cursor position only.",
+                    ));
                 }
                 return;
             }
 
             info!(
                 device_count = devices.len(),
-                "evdev 全局点击/滚轮监听已启动"
+                "{}", tr!(
+                    "evdev 全局点击/滚轮监听已启动",
+                    "evdev でマウスクリックとスクロールの監視を開始しました",
+                    "Started listening for global clicks and scrolls via evdev",
+                )
             );
 
             // 独立键盘只在左键按下或滚动时查询 Ctrl 是否按住，不读取键盘事件流。
@@ -281,7 +345,11 @@ fn spawn_evdev_listener(tx: Sender<GlobalInput>, stop_flag: Arc<AtomicBool>) {
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(err) => {
-                            debug!(%err, "evdev 读取异常");
+                            debug!(%err, "{}", tr!(
+                                "evdev 读取异常",
+                                "evdev の入力を読み取れませんでした",
+                                "Could not read evdev events",
+                            ));
                         }
                     }
                 }
@@ -353,7 +421,11 @@ impl CompositorHandler for HyprOverlayApp {
                 output = ?info.name,
                 logical_pos = ?info.logical_position,
                 scale = info.scale_factor,
-                "覆盖层进入 Wayland 显示器"
+                "{}", tr!(
+                    "覆盖层进入 Wayland 显示器",
+                    "オーバーレイが Wayland の出力に移動しました",
+                    "Overlay entered a Wayland output",
+                )
             );
         }
     }
@@ -444,23 +516,47 @@ delegate_registry!(HyprOverlayApp);
 
 pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<(), String> {
     let conn = Connection::connect_to_env().map_err(|e| {
-        format!("无法连接到 Wayland 合成器（请确认在 Hyprland/Wayland 会话下运行）: {e}")
+        tr_format!(
+            "无法连接到 Wayland 合成器（请确认在 Hyprland/Wayland 会话下运行）: {e}",
+            "Wayland コンポジターに接続できません。Hyprland/Wayland セッションで実行しているか確認してください: {e}",
+            "Could not connect to the Wayland compositor. Check that a Hyprland/Wayland session is running: {e}",
+        )
     })?;
-    let (globals, mut event_queue) = registry_queue_init::<HyprOverlayApp>(&conn)
-        .map_err(|e| format!("初始化 Wayland Registry 失败: {e}"))?;
+    let (globals, mut event_queue) = registry_queue_init::<HyprOverlayApp>(&conn).map_err(|e| {
+        tr_format!(
+            "初始化 Wayland Registry 失败: {e}",
+            "Wayland レジストリを初期化できませんでした: {e}",
+            "Could not initialize the Wayland registry: {e}"
+        )
+    })?;
     let qh = event_queue.handle();
 
-    let compositor_state = CompositorState::bind(&globals, &qh)
-        .map_err(|e| format!("绑定 wl_compositor 失败: {e}"))?;
-    let layer_shell = LayerShell::bind(&globals, &qh)
-        .map_err(|e| format!("绑定 zwlr_layer_shell_v1 失败（Hyprland 必需）: {e}"))?;
+    let compositor_state = CompositorState::bind(&globals, &qh).map_err(|e| {
+        tr_format!(
+            "绑定 wl_compositor 失败: {e}",
+            "wl_compositor にバインドできませんでした: {e}",
+            "Could not bind wl_compositor: {e}"
+        )
+    })?;
+    let layer_shell = LayerShell::bind(&globals, &qh).map_err(|e| {
+        tr_format!(
+            "绑定 zwlr_layer_shell_v1 失败（Hyprland 必需）: {e}",
+            "Hyprland に必要な zwlr_layer_shell_v1 にバインドできませんでした: {e}",
+            "Could not bind zwlr_layer_shell_v1, which Hyprland requires: {e}"
+        )
+    })?;
     let output_state = OutputState::new(&globals, &qh);
     let registry_state = RegistryState::new(&globals);
 
     let wl_surface = compositor_state.create_surface(&qh);
     // 关键：绑定空 wl_region 实现 100% 鼠标穿透，绝不拦截任何底层窗口点击
-    let empty_region =
-        Region::new(&compositor_state).map_err(|e| format!("创建空 wl_region 失败: {e}"))?;
+    let empty_region = Region::new(&compositor_state).map_err(|e| {
+        tr_format!(
+            "创建空 wl_region 失败: {e}",
+            "空の wl_region を作成できませんでした: {e}",
+            "Could not create an empty wl_region: {e}"
+        )
+    })?;
     wl_surface.set_input_region(Some(empty_region.wl_region()));
 
     let layer = layer_shell.create_layer_surface(
@@ -492,9 +588,13 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
 
     // 等待首次 layer-shell configure 获取显示器实际逻辑尺寸
     while !app.configured && !app.exit {
-        event_queue
-            .blocking_dispatch(&mut app)
-            .map_err(|e| format!("Wayland 初始调度失败: {e}"))?;
+        event_queue.blocking_dispatch(&mut app).map_err(|e| {
+            tr_format!(
+                "Wayland 初始调度失败: {e}",
+                "Wayland の初回イベント処理に失敗しました: {e}",
+                "Initial Wayland event dispatch failed: {e}"
+            )
+        })?;
     }
     if app.exit {
         return Ok(());
@@ -512,12 +612,24 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
 
     // 通过 raw-window-handle 将 wl_display + wl_surface 交给 wgpu 创建透明渲染表面
     let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
-        NonNull::new(conn.backend().display_ptr() as *mut _)
-            .ok_or_else(|| "Wayland display 指针为空".to_string())?,
+        NonNull::new(conn.backend().display_ptr() as *mut _).ok_or_else(|| {
+            tr!(
+                "Wayland display 指针为空",
+                "Wayland の display ポインターが null です",
+                "The Wayland display pointer is null"
+            )
+            .to_owned()
+        })?,
     ));
     let raw_window_handle = RawWindowHandle::Wayland(WaylandWindowHandle::new(
-        NonNull::new(app.layer.wl_surface().id().as_ptr() as *mut _)
-            .ok_or_else(|| "Wayland surface 指针为空".to_string())?,
+        NonNull::new(app.layer.wl_surface().id().as_ptr() as *mut _).ok_or_else(|| {
+            tr!(
+                "Wayland surface 指针为空",
+                "Wayland の surface ポインターが null です",
+                "The Wayland surface pointer is null"
+            )
+            .to_owned()
+        })?,
     ));
 
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -530,7 +642,13 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                 raw_display_handle,
                 raw_window_handle,
             })
-            .map_err(|e| format!("创建 Wayland wgpu 表面失败: {e}"))?
+            .map_err(|e| {
+                tr_format!(
+                    "创建 Wayland wgpu 表面失败: {e}",
+                    "Wayland 用の wgpu サーフェスを作成できませんでした: {e}",
+                    "Could not create the Wayland wgpu surface: {e}"
+                )
+            })?
     };
 
     let base_dir = config_path.as_deref().and_then(Path::parent);
@@ -554,11 +672,22 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
 
     let mut hypr_ipc = match HyprlandIpc::from_env() {
         Ok(ipc) => {
-            info!("已连接 Hyprland IPC，启用精确 cursorpos 光标同步");
+            info!(
+                "{}",
+                tr!(
+                    "已连接 Hyprland IPC，启用精确 cursorpos 光标同步",
+                    "Hyprland IPC に接続し、cursorpos によるカーソル追跡を有効にしました",
+                    "Connected to Hyprland IPC and enabled cursor tracking with cursorpos"
+                )
+            );
             Some(ipc)
         }
         Err(err) => {
-            warn!(%err, "Hyprland IPC 不可用，无法获取实时光标坐标");
+            warn!(%err, "{}", tr!(
+                "Hyprland IPC 不可用，无法获取实时光标坐标",
+                "Hyprland IPC が利用できないため、現在のカーソル位置を取得できません",
+                "Hyprland IPC is unavailable. Cannot read the current cursor position",
+            ));
             None
         }
     };
@@ -567,11 +696,23 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
     let stop_flag = Arc::new(AtomicBool::new(false));
     spawn_evdev_listener(ev_tx, Arc::clone(&stop_flag));
 
-    let tray = TrayController::try_new(world.coat, world.dot_mode, world.params.cat_scale);
+    let tray = TrayController::try_new(
+        world.coat,
+        world.dot_mode,
+        world.params.cat_scale,
+        config.display.language,
+    );
     let mut last_tick = Instant::now();
     let mut last_size = (phys_w, phys_h, app.scale_factor);
 
-    info!("cat-cursor Hyprland 覆盖层已启动（Ctrl+C 或托盘退出）");
+    info!(
+        "{}",
+        tr!(
+            "cat-cursor Hyprland 覆盖层已启动（Ctrl+C 或托盘退出）",
+            "cat-cursor の Hyprland オーバーレイを起動しました（Ctrl+C またはトレイから終了）",
+            "Started the cat-cursor Hyprland overlay. Press Ctrl+C or use the tray menu to quit"
+        )
+    );
 
     while !app.exit {
         let frame_start = Instant::now();
@@ -580,11 +721,19 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
             && let Err(err) = guard.read()
             && !matches!(&err, WaylandError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
         {
-            warn!(%err, "读取 Wayland 事件失败");
+            warn!(%err, "{}", tr!(
+                "读取 Wayland 事件失败",
+                "Wayland イベントを読み取れませんでした",
+                "Could not read Wayland events",
+            ));
             break;
         }
         if let Err(err) = event_queue.dispatch_pending(&mut app) {
-            warn!(%err, "分派 Wayland 事件失败");
+            warn!(%err, "{}", tr!(
+                "分派 Wayland 事件失败",
+                "Wayland イベントを処理できませんでした",
+                "Could not dispatch Wayland events",
+            ));
             break;
         }
         let _ = conn.flush();
@@ -604,6 +753,10 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
             match cmd {
                 TrayCommand::ToggleCat => world.show_cat = !world.show_cat,
                 TrayCommand::Preview(input) => world.push_input(input),
+                TrayCommand::SetLanguage(language) => {
+                    config.set_language(language, &mut config_path);
+                    tray.set_active_language(language, world.params.cat_scale);
+                }
                 TrayCommand::SetScale(scale) => {
                     let active = config.set_scale(scale, &mut config_path);
                     world.set_scale(active);
@@ -612,13 +765,29 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                 TrayCommand::SetDotMode(mode) => {
                     world.dot_mode = mode;
                     tray.set_active_dot_mode(mode);
-                    info!(?mode, "切换定位圆点模式");
+                    info!(
+                        ?mode,
+                        "{}",
+                        tr!(
+                            "切换定位圆点模式",
+                            "カーソルマーカーの表示方法を変更しました",
+                            "Changed the cursor marker mode"
+                        )
+                    );
                 }
                 TrayCommand::SetCoat(coat) => {
                     world.coat = coat;
                     renderer.reload_skin(SkinSource::ProceduralVector);
                     tray.set_active_coat(coat);
-                    info!(coat = coat.id(), "切换猫咪皮肤");
+                    info!(
+                        coat = coat.id(),
+                        "{}",
+                        tr!(
+                            "切换猫咪皮肤",
+                            "猫の種類を変更しました",
+                            "Changed the cat’s coat"
+                        )
+                    );
                 }
                 TrayCommand::ReloadConfig => {
                     let (reloaded, path) = AppConfig::load(config_path.as_deref());
@@ -634,7 +803,7 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                     renderer.reload_skin(config.load_skin(base_dir));
                     tray.set_active_coat(world.coat);
                     tray.set_active_dot_mode(world.dot_mode);
-                    tray.set_active_scale(world.params.cat_scale);
+                    tray.set_active_language(config.display.language, world.params.cat_scale);
                 }
                 TrayCommand::Quit => app.exit = true,
             }
@@ -663,7 +832,13 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                 renderer.resize(cur_phys_w, cur_phys_h, app.scale_factor as f32);
             }
             Err(wgpu::SurfaceError::Timeout) => {}
-            Err(err) => warn!(%err, "渲染帧出错"),
+            Err(err) => {
+                warn!(%err, "{}", tr!(
+                    "渲染帧出错",
+                    "フレームを描画できませんでした",
+                    "Could not render the frame",
+                ))
+            }
         }
 
         let target_frame =

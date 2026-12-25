@@ -2,7 +2,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use cat_core::{CatCoat, DotMode, PhysicsParams};
+use cat_core::i18n::{Language, set_locale};
+use cat_core::{CatCoat, DotMode, PhysicsParams, tr};
 use cat_render::{DotStyle, SkinAtlas, SkinSource};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -21,6 +22,8 @@ pub struct AppConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisplayConfig {
+    #[serde(default)]
+    pub language: Language,
     #[serde(default = "default_true")]
     pub show_cat: bool,
     /// 兼容旧版配置字段；优先使用 [dot].mode
@@ -33,6 +36,7 @@ pub struct DisplayConfig {
 impl Default for DisplayConfig {
     fn default() -> Self {
         Self {
+            language: Language::Auto,
             show_cat: true,
             show_dot: None,
             fps_limit: 60,
@@ -166,23 +170,46 @@ impl AppConfig {
             .map(Path::to_path_buf)
             .or_else(Self::resolve_default_path);
         let Some(cfg_path) = path else {
-            info!("未发现 config.toml，使用默认配置运行（小黑猫矢量皮肤，定位球关闭）");
+            set_locale(Language::Auto.resolve());
+            info!(
+                "{}",
+                tr!(
+                    "未发现 config.toml，使用默认配置运行（小黑猫矢量皮肤，定位圆点关闭）",
+                    "config.toml が見つからないため、初期設定を使用します（黒猫、カーソルの目印はオフ）",
+                    "No config.toml found. Using defaults (black cat, pointer dot off)."
+                )
+            );
             return (Self::default(), None);
         };
         match std::fs::read_to_string(&cfg_path) {
             Ok(content) => match toml::from_str::<Self>(&content) {
                 Ok(mut parsed) => {
+                    set_locale(parsed.display.language.resolve());
                     parsed.cat.scale = normalized_scale(parsed.cat.scale);
-                    info!(path = %cfg_path.display(), "已加载配置文件");
+                    info!(path = %cfg_path.display(), "{}", tr!(
+                        "已加载配置文件",
+                        "設定ファイルを読み込みました",
+                        "Loaded configuration file."
+                    ));
                     (parsed, Some(cfg_path))
                 }
                 Err(err) => {
-                    warn!(path = %cfg_path.display(), %err, "配置文件解析失败，回退至默认配置");
+                    set_locale(Language::Auto.resolve());
+                    warn!(path = %cfg_path.display(), %err, "{}", tr!(
+                        "配置文件解析失败，回退至默认配置",
+                        "設定ファイルを解析できないため、初期設定を使用します",
+                        "Could not parse the configuration file. Using defaults."
+                    ));
                     (Self::default(), Some(cfg_path))
                 }
             },
             Err(err) => {
-                warn!(path = %cfg_path.display(), %err, "无法读取配置文件，回退至默认配置");
+                set_locale(Language::Auto.resolve());
+                warn!(path = %cfg_path.display(), %err, "{}", tr!(
+                    "无法读取配置文件，回退至默认配置",
+                    "設定ファイルを読み込めないため、初期設定を使用します",
+                    "Could not read the configuration file. Using defaults."
+                ));
                 (Self::default(), Some(cfg_path))
             }
         }
@@ -191,19 +218,44 @@ impl AppConfig {
     /// 先在本次会话应用大小，保存失败时不影响当前动画。
     pub fn set_scale(&mut self, scale: f32, path: &mut Option<PathBuf>) -> f32 {
         self.cat.scale = normalized_scale(scale);
+        // 先按 f32 的有效精度格式化，避免直接扩展为 f64 写出精度噪声。
+        Self::persist(path, "cat", "scale", &format!("{:?}", self.cat.scale));
+        self.cat.scale
+    }
+
+    pub fn set_language(&mut self, language: Language, path: &mut Option<PathBuf>) {
+        self.display.language = language;
+        set_locale(language.resolve());
+        let value = toml_edit::value(language.code()).to_string();
+        Self::persist(path, "display", "language", &value);
+    }
+
+    fn persist(path: &mut Option<PathBuf>, section: &str, key: &str, literal: &str) {
         let target = path
             .clone()
             .or_else(Self::resolve_default_path)
             .or_else(Self::user_config_path);
         if let Some(target) = target {
-            match save_scale(&target, self.cat.scale) {
+            match save_setting(&target, section, key, literal) {
                 Ok(()) => *path = Some(target),
-                Err(err) => warn!(path = %target.display(), %err, "桌宠大小已更改，未能写入配置"),
+                Err(err) => warn!(path = %target.display(), section, key, %err, "{}", tr!(
+                    "设置已生效，但未能写入配置文件",
+                    "変更を適用しましたが、設定ファイルに保存できませんでした",
+                    "Applied the change but could not save it to the configuration file."
+                )),
             }
         } else {
-            warn!("无法确定用户配置目录，桌宠大小仅在本次运行生效");
+            warn!(
+                section,
+                key,
+                "{}",
+                tr!(
+                    "无法确定用户配置目录，设置仅在本次运行生效",
+                    "ユーザー設定の保存先が不明なため、変更は今回のみ有効です",
+                    "Could not locate the user configuration directory. This change applies only to the current session."
+                )
+            );
         }
-        self.cat.scale
     }
 
     pub fn resolved_dot_mode(&self) -> DotMode {
@@ -255,19 +307,27 @@ impl AppConfig {
         };
         match SkinAtlas::load_from_files(&png_path, meta_path.as_deref()) {
             Ok(atlas) => {
-                info!(path = %png_path.display(), "已加载自定义外部猫咪精灵图");
+                info!(path = %png_path.display(), "{}", tr!(
+                    "已加载自定义外部猫咪精灵图",
+                    "猫のカスタムスプライトを読み込みました",
+                    "Loaded the custom cat sprite."
+                ));
                 SkinSource::ExternalSprite(atlas)
             }
             Err(err) => {
-                warn!(%err, "外部精灵图加载失败，回退至内置实时 3D 骨骼矢量皮肤");
+                warn!(%err, "{}", tr!(
+                    "外部精灵图加载失败，回退至内置实时 3D 骨骼矢量皮肤",
+                    "カスタムスプライトを読み込めないため、内蔵の 3D ベクタースキンを使用します",
+                    "Could not load the custom sprite. Using the built-in 3D vector skin."
+                ));
                 SkinSource::ProceduralVector
             }
         }
     }
 }
 
-/// 重新读取最新配置，只替换已有数字的字节范围，缺少字段时用 TOML 编辑器补齐。
-fn save_scale(path: &Path, scale: f32) -> io::Result<()> {
+/// 重新读取最新配置，只替换已有值的字节范围，缺少字段时用 TOML 编辑器补齐。
+fn save_setting(path: &Path, section: &str, key: &str, literal: &str) -> io::Result<()> {
     let path = if path.is_symlink() {
         path.canonicalize()?
     } else {
@@ -277,25 +337,29 @@ fn save_scale(path: &Path, scale: f32) -> io::Result<()> {
         Ok(meta) if meta.is_file() && !meta.permissions().readonly() => {
             (fs::read_to_string(&path)?, Some(meta.permissions()))
         }
-        Ok(_) => return Err(io::Error::other("配置路径不是可写的普通文件")),
+        Ok(_) => {
+            return Err(io::Error::other(tr!(
+                "配置路径不是可写的普通文件",
+                "指定したパスは書き込み可能な通常ファイルではありません",
+                "The configuration path is not a writable regular file."
+            )));
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => (String::new(), None),
         Err(e) => return Err(e),
     };
     toml::from_str::<AppConfig>(&raw).map_err(io::Error::other)?;
     let doc = toml_edit::ImDocument::parse(raw.as_str()).map_err(io::Error::other)?;
-    // 先按 f32 的有效精度格式化，避免直接扩展为 f64 写出精度噪声。
-    let number = format!("{scale:?}");
     let updated = if let Some(span) = doc
-        .get("cat")
-        .and_then(|cat| cat.get("scale"))
+        .get(section)
+        .and_then(|table| table.get(key))
         .and_then(|s| s.span())
     {
         let mut result = raw.clone();
-        result.replace_range(span, &number);
+        result.replace_range(span, literal);
         result
     } else {
         let mut doc = doc.into_mut();
-        doc["cat"]["scale"] = toml_edit::Item::Value(number.parse().map_err(io::Error::other)?);
+        doc[section][key] = toml_edit::Item::Value(literal.parse().map_err(io::Error::other)?);
         doc.to_string()
     };
     if updated == raw {
@@ -313,7 +377,11 @@ fn save_scale(path: &Path, scale: f32) -> io::Result<()> {
     if let Some(permissions) = permissions {
         temp.as_file().set_permissions(permissions)?;
         if fs::read_to_string(&path)? != raw {
-            return Err(io::Error::other("保存期间配置已被修改"));
+            return Err(io::Error::other(tr!(
+                "保存期间配置已被修改",
+                "保存中に設定ファイルが変更されました",
+                "The configuration file changed while saving."
+            )));
         }
         temp.persist(&path)?;
     } else {
@@ -336,6 +404,107 @@ fn resolve_relative(raw: &str, base_dir: Option<&Path>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_language_round_trips_without_a_top_level_key() {
+        for (raw, expected) in [
+            ("", "auto"),
+            ("[display]\nlanguage = 'zh-CN'", "zh-CN"),
+            ("[display]\nlanguage = 'ja'", "ja"),
+            ("[display]\nlanguage = 'en'", "en"),
+            ("[display]\nlanguage = 'unknown'", "auto"),
+        ] {
+            let config: AppConfig = toml::from_str(raw).unwrap();
+            let encoded = toml::Value::try_from(&config).unwrap();
+            assert_eq!(
+                encoded["display"]
+                    .get("language")
+                    .and_then(toml::Value::as_str),
+                Some(expected)
+            );
+            assert!(encoded.get("language").is_none());
+        }
+    }
+
+    #[test]
+    fn switching_language_and_scale_keeps_both_settings_and_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pet.toml");
+        let original = "[display]\r\nlanguage = \"en\" # UI\r\nfps_limit = 90\r\n[cat]\r\nscale = 0.5 # size\r\n[plugin]\r\nextra = 'keep'\r\n";
+        fs::write(&file, original).unwrap();
+        let (mut config, mut path) = AppConfig::load(Some(&file));
+        assert_eq!(config.display.language, Language::En);
+        config.set_language(Language::Ja, &mut path);
+        assert_eq!(config.display.language, Language::Ja);
+        config.set_scale(1.5, &mut path);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            original.replace("\"en\"", "\"ja\"").replace("0.5", "1.5")
+        );
+        let (reloaded, _) = AppConfig::load(path.as_deref());
+        assert_eq!(reloaded.display.language, Language::Ja);
+        assert_eq!(reloaded.display.fps_limit, 90);
+        assert_eq!(reloaded.cat.scale, 1.5);
+    }
+
+    #[test]
+    fn language_can_be_added_to_a_new_file_and_changed_after_rescaling() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("custom/pet.toml");
+        let (mut config, mut path) = AppConfig::load(Some(&file));
+        config.set_language(Language::Zh, &mut path);
+        let saved = fs::read_to_string(&file)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap();
+        assert_eq!(saved["display"]["language"].as_str(), Some("zh-CN"));
+        assert_eq!(saved.len(), 1);
+        config.set_scale(1.25, &mut path);
+        config.set_language(Language::Auto, &mut path);
+        let (reloaded, _) = AppConfig::load(path.as_deref());
+        assert_eq!(reloaded.display.language, Language::Auto);
+        assert_eq!(reloaded.cat.scale, 1.25);
+    }
+
+    #[test]
+    fn unknown_language_keeps_other_settings_and_malformed_files_are_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("custom.toml");
+        fs::write(&file, "display = { language = 'unknown', fps_limit = 120 }").unwrap();
+        let (mut config, mut path) = AppConfig::load(Some(&file));
+        assert_eq!(config.display.language, Language::Auto);
+        assert_eq!(config.display.fps_limit, 120);
+        let invalid = "[display\nlanguage='ja'\n";
+        fs::write(&file, invalid).unwrap();
+        config.set_language(Language::En, &mut path);
+        assert_eq!(config.display.language, Language::En);
+        assert_eq!(fs::read_to_string(&file).unwrap(), invalid);
+        assert_eq!(
+            AppConfig::load(Some(&file)).0.display.language,
+            Language::Auto
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adding_language_to_an_inline_table_preserves_the_symlink_and_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("actual.toml");
+        let link = dir.path().join("personal.toml");
+        fs::write(&file, "display = { fps_limit = 120, extra = 42 } # keep\n").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let (mut config, mut path) = AppConfig::load(Some(&link));
+        config.set_language(Language::Ja, &mut path);
+        assert!(link.is_symlink());
+        assert_eq!(path.as_deref(), Some(link.as_path()));
+        let raw = fs::read_to_string(&file).unwrap();
+        assert!(raw.contains("# keep"));
+        let saved = raw.parse::<toml::Table>().unwrap();
+        assert_eq!(saved["display"]["extra"].as_integer(), Some(42));
+        let (reloaded, _) = AppConfig::load(Some(&file));
+        assert_eq!(reloaded.display.language, Language::Ja);
+        assert_eq!(reloaded.display.fps_limit, 120);
+    }
 
     #[test]
     fn loaded_scale_is_finite_and_shared_by_rendering_and_motion() {

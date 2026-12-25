@@ -7,7 +7,7 @@ mod safe_area;
 use std::path::Path;
 
 use bytemuck::{Pod, Zeroable};
-use cat_core::{DotMode, RenderState, SpriteSheetMeta};
+use cat_core::{DotMode, RenderState, SpriteSheetMeta, tr, tr_format};
 use tracing::{info, warn};
 
 use crate::rig::{ProceduralCatRig, RIG_TEX_SIZE};
@@ -55,24 +55,47 @@ impl SkinAtlas {
 
     pub fn load_from_files(png_path: &Path, meta_path: Option<&Path>) -> Result<Self, String> {
         let img = image::open(png_path)
-            .map_err(|e| format!("无法加载精灵图 {}: {e}", png_path.display()))?
+            .map_err(|e| {
+                tr_format!(
+                    "无法加载精灵图 {}: {e}",
+                    "スプライトシート {} を読み込めませんでした: {e}",
+                    "Could not load sprite sheet {}: {e}",
+                    png_path.display()
+                )
+            })?
             .to_rgba8();
         let (width, height) = img.dimensions();
         let meta = match meta_path {
             Some(path) => {
-                let raw = std::fs::read_to_string(path)
-                    .map_err(|e| format!("无法读取精灵图配置 {}: {e}", path.display()))?;
+                let raw = std::fs::read_to_string(path).map_err(|e| {
+                    tr_format!(
+                        "无法读取精灵图配置 {}: {e}",
+                        "スプライト設定ファイル {} を読み込めませんでした: {e}",
+                        "Could not read sprite metadata from {}: {e}",
+                        path.display()
+                    )
+                })?;
                 let ext = path
                     .extension()
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if ext == "json" {
-                    SpriteSheetMeta::from_json_str(&raw)
-                        .map_err(|e| format!("JSON 帧配置解析失败: {e}"))?
+                    SpriteSheetMeta::from_json_str(&raw).map_err(|e| {
+                        tr_format!(
+                            "JSON 帧配置解析失败: {e}",
+                            "JSON 形式のフレーム設定を解析できませんでした: {e}",
+                            "Could not parse JSON frame data: {e}"
+                        )
+                    })?
                 } else {
-                    SpriteSheetMeta::from_toml_str(&raw)
-                        .map_err(|e| format!("TOML 帧配置解析失败: {e}"))?
+                    SpriteSheetMeta::from_toml_str(&raw).map_err(|e| {
+                        tr_format!(
+                            "TOML 帧配置解析失败: {e}",
+                            "TOML 形式のフレーム設定を解析できませんでした: {e}",
+                            "Could not parse TOML frame data: {e}"
+                        )
+                    })?
                 }
             }
             None => {
@@ -176,7 +199,14 @@ impl<'window> CatRenderer<'window> {
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
         }))
-        .ok_or_else(|| "未找到兼容透明叠加表面的 GPU 适配器".to_string())?;
+        .ok_or_else(|| {
+            tr!(
+                "未找到兼容透明叠加表面的 GPU 适配器",
+                "透明なオーバーレイに対応する GPU が見つかりません",
+                "No GPU supports the transparent overlay"
+            )
+            .to_owned()
+        })?;
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -188,7 +218,13 @@ impl<'window> CatRenderer<'window> {
             },
             None,
         ))
-        .map_err(|e| format!("创建 wgpu Device 失败: {e}"))?;
+        .map_err(|e| {
+            tr_format!(
+                "创建 wgpu Device 失败: {e}",
+                "wgpu デバイスを作成できませんでした: {e}",
+                "Could not create the wgpu device: {e}"
+            )
+        })?;
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -211,7 +247,11 @@ impl<'window> CatRenderer<'window> {
         } else {
             warn!(
                 modes = ?caps.alpha_modes,
-                "表面未声明 PreMultiplied/PostMultiplied 透明模式，回退至首个可用模式"
+                "{}", tr!(
+                    "表面未声明 PreMultiplied/PostMultiplied 透明模式，回退至首个可用模式",
+                    "PreMultiplied と PostMultiplied のいずれも使えないため、利用可能な最初の透過モードを使用します",
+                    "Neither PreMultiplied nor PostMultiplied is available. Using the first supported alpha mode",
+                )
             );
             caps.alpha_modes[0]
         };
@@ -241,7 +281,12 @@ impl<'window> CatRenderer<'window> {
             width = config.width,
             height = config.height,
             scale_factor,
-            "wgpu 透明渲染表面初始化完成"
+            "{}",
+            tr!(
+                "wgpu 透明渲染表面初始化完成",
+                "wgpu の透明な描画サーフェスを初期化しました",
+                "Initialized the transparent wgpu surface"
+            )
         );
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {

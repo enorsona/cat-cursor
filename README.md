@@ -1,8 +1,23 @@
 # cat-cursor
 
+[简体中文](README.md) · [日本語](README.ja.md) · [English](README.en.md)
+
 猫咪会跟着桌面光标走动，在你点击时伸爪拍向光标。支持 Linux Hyprland、macOS 和 Windows。透明置顶窗口保留系统光标，点击、拖动和滚轮操作继续交给原应用。
 
 动作和交互参考 [Cat Cursor](https://cat-cursor-xi.vercel.app/) 的 [16 个动画片段](https://cat-cursor-xi.vercel.app/#sheet)。内置皮肤使用 22° 俯角投影，按移动速度调整步幅、头部朝向和尾巴摆动。转身时四肢、耳朵和眼睛会随视角互相遮挡。
+
+## 界面语言
+
+在托盘的「语言 / Language」菜单中选择「跟随系统」「简体中文」「日本語」或「English」，立即生效。默认按系统语言偏好顺序选择第一个支持的语言，找不到时使用英语。从 v0.3.0 起，内置皮肤的喵叫气泡也会切换语言。
+
+也可以在 `config.toml` 中设置 `language`，可选值为 `"auto"`（跟随系统）、`"zh-CN"`（简体中文）、`"ja"`（日语）和 `"en"`（英语）。
+
+```toml
+[display]
+language = "auto"
+```
+
+手动修改配置后，在托盘中选择「重载配置与外部皮肤」。运行 `cat-cursor --config config.toml --help` 可查看对应语言的命令行帮助。
 
 ## 鼠标操作
 
@@ -28,7 +43,7 @@
 
 - 从托盘「切换皮肤」中选择小黑猫（默认）、橘猫、奶牛猫、三花猫、暹罗猫、白团子或缅因猫（少爷）。要在启动时显示银灰虎斑缅因猫，在 `[skin]` 下设置 `preset = "maine_coon"`。
 - 从「桌宠大小」选择 35% 到 300% 的 10 个档位，立即生效。需要其他比例时可以在 `[cat]` 下设置 `scale = 0.85` 等自定义值，并选择「重载配置与外部皮肤」。
-- 大小保存到当前配置文件。未指定 `--config` 时优先读取工作目录中的 `config.toml`，其次读取用户配置。首次调整大小且没有配置时，在 macOS 和 Linux 创建 `~/.config/cat-cursor/config.toml`，在 Windows 创建 `%APPDATA%/cat-cursor/config.toml`。配置不可写时，本次调整仅在当前进程生效。
+- 大小和语言会自动保存到当前配置文件。未指定 `--config` 时优先读取工作目录中的 `config.toml`，其次读取用户配置。首次调整大小或语言且没有配置时，在 macOS 和 Linux 创建 `~/.config/cat-cursor/config.toml`，在 Windows 创建 `%APPDATA%/cat-cursor/config.toml`。配置不可写时，本次调整仅在当前进程生效。
 - 猫咪靠近屏幕边缘时会向内调整，通常保留 8 个逻辑像素的空隙。光标、定位点和涟漪仍在实际点击位置。macOS 会跟随光标切换显示器，按各屏的可见工作区避开菜单栏和 Dock。
 - 可以在 `config.toml` 中指定外部 PNG 精灵图和 TOML/JSON 帧配置。旧图集缺少 `stretch`、`loading` 或 `meow` 时会回退到 `idle`。
 - `cat.offset_x` 和 `cat.offset_y` 默认都是 0，前爪以光标为目标。旧配置里的偏移仍会叠加到目标上。要按新默认值对准光标，请移除旧偏移或将两项改为 0。
@@ -48,7 +63,7 @@ cat-cursor/
 
 ## 快速开始
 
-从 [Releases](../../releases) 下载对应平台的压缩包解压运行，也可用以下命令在本地编译运行。
+从 [GitHub Releases](https://github.com/enorsona/cat-cursor/releases) 下载对应平台的压缩包解压运行，也可用以下命令在本地编译运行。
 
 ```sh
 cargo test --workspace

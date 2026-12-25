@@ -2,6 +2,8 @@ use std::f32::consts::PI;
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::Locale;
+
 /// 8 方向移动量化（用于外部精灵图映射及测试校验；矢量骨骼模式下同时支持 360° 连续偏航角）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum Direction8 {
@@ -110,14 +112,34 @@ impl CatCoat {
     }
 
     pub const fn display_name(self) -> &'static str {
+        self.localized_name(Locale::Zh)
+    }
+
+    pub const fn localized_name(self, locale: Locale) -> &'static str {
         match self {
-            Self::Black => "小黑猫（原版经典）",
-            Self::Orange => "橘猫条纹（原版橘猫）",
-            Self::Tuxedo => "奶牛猫（黑白礼服）",
-            Self::Calico => "三花猫",
-            Self::Siamese => "暹罗猫",
-            Self::White => "白团子（异瞳）",
-            Self::MaineCoon => "缅因猫（少爷）",
+            Self::Black => locale.text(
+                "小黑猫（原版经典）",
+                "黒猫（クラシック）",
+                "Black Cat (Classic)",
+            ),
+            Self::Orange => locale.text(
+                "橘猫条纹（原版橘猫）",
+                "茶トラ（オリジナル）",
+                "Orange Tabby (Original)",
+            ),
+            Self::Tuxedo => locale.text("奶牛猫（黑白礼服）", "白黒猫（タキシード）", "Tuxedo Cat"),
+            Self::Calico => locale.text("三花猫", "三毛猫", "Calico"),
+            Self::Siamese => locale.text("暹罗猫", "シャム猫", "Siamese"),
+            Self::White => locale.text(
+                "白团子（异瞳）",
+                "白猫（オッドアイ）",
+                "White Cat (Odd-Eyed)",
+            ),
+            Self::MaineCoon => locale.text(
+                "缅因猫（少爷）",
+                "メインクーン（シャオイエ）",
+                "Maine Coon (Shaoye)",
+            ),
         }
     }
 
@@ -149,10 +171,26 @@ pub enum DotMode {
 
 impl DotMode {
     pub const fn display_name(self) -> &'static str {
+        self.localized_name(Locale::Zh)
+    }
+
+    pub const fn localized_name(self, locale: Locale) -> &'static str {
         match self {
-            Self::Off => "关闭（推荐，不遮挡系统光标）",
-            Self::Smart => "智能淡入（小猫落后时提示）",
-            Self::Always => "常驻高对比度圆点",
+            Self::Off => locale.text(
+                "关闭（推荐，不遮挡系统光标）",
+                "オフ（推奨、カーソルを隠さない）",
+                "Off (Recommended)",
+            ),
+            Self::Smart => locale.text(
+                "智能淡入（小猫落后时提示）",
+                "自動（猫が遅れたときに表示）",
+                "Auto (When the Cat Falls Behind)",
+            ),
+            Self::Always => locale.text(
+                "常驻高对比度圆点",
+                "常に表示（高コントラスト）",
+                "Always On (High Contrast)",
+            ),
         }
     }
 }
