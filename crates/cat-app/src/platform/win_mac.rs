@@ -17,8 +17,18 @@ use winit::{
 use crate::config::AppConfig;
 use crate::tray::{TrayCommand, TrayController};
 
+#[cfg(target_os = "windows")]
+mod layered;
 #[cfg(target_os = "macos")]
 mod macos_display;
+#[cfg(target_os = "windows")]
+mod windows_renderer;
+#[cfg(any(target_os = "windows", test))]
+mod windows_startup;
+#[cfg(target_os = "windows")]
+use windows_renderer::WindowsRenderer as DesktopRenderer;
+#[cfg(target_os = "macos")]
+type DesktopRenderer = CatRenderer<'static>;
 
 struct WinMacApp {
     config: AppConfig,
@@ -28,8 +38,9 @@ struct WinMacApp {
     input_tx: Sender<GlobalInput>,
     input_rx: Receiver<GlobalInput>,
 
+    fatal_error: Option<String>,
     window: Option<Arc<Window>>,
-    renderer: Option<CatRenderer<'static>>,
+    renderer: Option<DesktopRenderer>,
     tray: Option<TrayController>,
     #[cfg(target_os = "windows")]
     window_origin_logical: (f32, f32),
@@ -57,6 +68,7 @@ impl WinMacApp {
             dot_style,
             input_tx,
             input_rx,
+            fatal_error: None,
             window: None,
             renderer: None,
             tray: None,
@@ -68,6 +80,55 @@ impl WinMacApp {
             last_tick: Instant::now(),
             #[cfg(target_os = "macos")]
             _mac_monitor: None,
+        }
+    }
+
+    fn create_overlay(
+        &self,
+        event_loop: &ActiveEventLoop,
+        attrs: WindowAttributes,
+    ) -> Result<(Arc<Window>, DesktopRenderer), String> {
+        let create_window = || -> Result<Arc<Window>, String> {
+            let window = event_loop.create_window(attrs.clone()).map_err(|err| {
+                tr_format!(
+                    "创建透明悬浮窗口失败：{err}",
+                    "透明なオーバーレイウィンドウを作成できませんでした：{err}",
+                    "Could not create the transparent overlay window: {err}"
+                )
+            })?;
+            window.set_cursor_hittest(false).map_err(|err| {
+                tr_format!(
+                    "无法启用鼠标穿透：{err}",
+                    "マウスのクリック透過を有効にできませんでした：{err}",
+                    "Could not enable mouse click-through: {err}"
+                )
+            })?;
+            #[cfg(target_os = "macos")]
+            macos_native::configure_overlay_window(&window);
+            Ok(Arc::new(window))
+        };
+        let window = create_window()?;
+        let base_dir = self.config_path.as_deref().and_then(Path::parent);
+        let load_skin = || self.config.load_skin(base_dir);
+        let gpu = create_gpu_renderer(&window, load_skin);
+        #[cfg(target_os = "macos")]
+        return Ok((window, gpu?));
+
+        #[cfg(target_os = "windows")]
+        match gpu {
+            Ok(renderer) => Ok((window, DesktopRenderer::Gpu(Box::new(renderer)))),
+            Err(err) => {
+                // A Vulkan/GL probe can leave a child surface on the HWND.
+                // A layered bitmap needs its own clean window for per-pixel color.
+                warn!(%err, "{}", tr!(
+                    "改用 Windows 分层窗口绘制桌宠",
+                    "Windows のレイヤードウィンドウで描画します",
+                    "Using a Windows layered bitmap for transparency"
+                ));
+                let fresh = create_window()?;
+                let renderer = DesktopRenderer::layered(&fresh, load_skin())?;
+                Ok((fresh, renderer))
+            }
         }
     }
 
@@ -148,6 +209,29 @@ impl WinMacApp {
     }
 }
 
+fn create_gpu_renderer(
+    window: &Arc<Window>,
+    load_skin: impl FnOnce() -> SkinSource,
+) -> Result<CatRenderer<'static>, String> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let surface = instance.create_surface(Arc::clone(window)).map_err(|err| {
+        tr_format!(
+            "创建 wgpu 表面失败：{err}",
+            "wgpu サーフェスを作成できませんでした：{err}",
+            "Could not create the wgpu surface: {err}"
+        )
+    })?;
+    let size = window.inner_size();
+    CatRenderer::with_skin_loader(
+        &instance,
+        surface,
+        size.width,
+        size.height,
+        window.scale_factor() as f32,
+        load_skin,
+    )
+}
+
 impl ApplicationHandler for WinMacApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -166,44 +250,33 @@ impl ApplicationHandler for WinMacApp {
             ),
         };
 
-        #[allow(unused_mut)]
-        let mut attrs = WindowAttributes::default()
+        let attrs = WindowAttributes::default()
             .with_title("cat-cursor")
             .with_transparent(true)
             .with_decorations(false)
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_position(pos)
-            .with_inner_size(size)
-            .with_active(false);
+            .with_inner_size(size);
+
+        #[cfg(target_os = "windows")]
+        let attrs = windows_startup::attributes(attrs);
 
         #[cfg(target_os = "macos")]
-        {
+        let attrs = {
             use winit::platform::macos::WindowAttributesExtMacOS;
-            attrs = attrs.with_has_shadow(false);
-        }
+            attrs.with_has_shadow(false).with_active(false)
+        };
 
-        let window = match event_loop.create_window(attrs) {
-            Ok(w) => Arc::new(w),
+        let (window, renderer) = match self.create_overlay(event_loop, attrs) {
+            Ok(overlay) => overlay,
             Err(err) => {
-                warn!(%err, "{}", tr!(
-                    "创建透明悬浮窗口失败",
-                    "透明なオーバーレイウィンドウを作成できませんでした",
-                    "Could not create the transparent overlay window",
-                ));
+                self.fatal_error = Some(err);
                 event_loop.exit();
                 return;
             }
         };
-
-        if let Err(err) = window.set_cursor_hittest(false) {
-            warn!(%err, "{}", tr!(
-                "set_cursor_hittest(false) 调用失败",
-                "set_cursor_hittest(false) の呼び出しに失敗しました",
-                "The call to set_cursor_hittest(false) failed",
-            ));
-        }
-
+        let inner = window.inner_size();
         self.scale_factor = window.scale_factor() as f32;
         #[cfg(target_os = "windows")]
         {
@@ -212,55 +285,13 @@ impl ApplicationHandler for WinMacApp {
                 inner_pos.x as f32 / self.scale_factor,
                 inner_pos.y as f32 / self.scale_factor,
             );
-            windows_native::configure_overlay_window(&window);
         }
 
         #[cfg(target_os = "macos")]
         {
-            macos_native::configure_overlay_window(&window);
             self._mac_monitor = Some(macos_native::GlobalMouseMonitor::install(
                 self.input_tx.clone(),
             ));
-        }
-
-        #[cfg(target_os = "windows")]
-        windows_native::spawn_rdev_listener(self.input_tx.clone());
-
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let surface = match instance.create_surface(Arc::clone(&window)) {
-            Ok(s) => s,
-            Err(err) => {
-                warn!(%err, "{}", tr!(
-                    "创建 wgpu 表面失败",
-                    "wgpu サーフェスを作成できませんでした",
-                    "Could not create the wgpu surface",
-                ));
-                event_loop.exit();
-                return;
-            }
-        };
-
-        let base_dir = self.config_path.as_deref().and_then(Path::parent);
-        let skin = self.config.load_skin(base_dir);
-        let inner = window.inner_size();
-        match CatRenderer::new(
-            &instance,
-            surface,
-            inner.width.max(1),
-            inner.height.max(1),
-            self.scale_factor,
-            skin,
-        ) {
-            Ok(renderer) => self.renderer = Some(renderer),
-            Err(err) => {
-                warn!(%err, "{}", tr!(
-                    "初始化渲染器失败",
-                    "レンダラーを初期化できませんでした",
-                    "Could not initialize the renderer",
-                ));
-                event_loop.exit();
-                return;
-            }
         }
 
         self.tray = Some(TrayController::try_new(
@@ -269,6 +300,29 @@ impl ApplicationHandler for WinMacApp {
             self.world.params.cat_scale,
             self.config.display.language,
         ));
+        #[cfg(target_os = "windows")]
+        {
+            if let Err(err) = windows_startup::present_then_show(
+                |reconfigure| {
+                    if reconfigure {
+                        renderer.reconfigure_surface();
+                    }
+                    renderer.present_transparent_frame()
+                },
+                || window.set_visible(true),
+                || windows_native::configure_overlay_window(&window),
+            ) {
+                self.fatal_error = Some(tr_format!(
+                    "无法提交首帧透明画面：{err}",
+                    "透明な初期フレームを表示できませんでした：{err}",
+                    "Could not present the first transparent frame: {err}"
+                ));
+                event_loop.exit();
+                return;
+            }
+            windows_native::spawn_rdev_listener(self.input_tx.clone());
+        }
+        self.renderer = Some(renderer);
         self.window = Some(window);
         self.last_tick = Instant::now();
         info!(
@@ -284,7 +338,11 @@ impl ApplicationHandler for WinMacApp {
         );
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // Ignore queued events belonging to a discarded GPU probe window.
+        if self.window.as_ref().is_none_or(|win| win.id() != id) {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             // AppKit delivers pending geometry events after setFrame. On macOS
@@ -298,8 +356,12 @@ impl ApplicationHandler for WinMacApp {
             }
             #[cfg(target_os = "windows")]
             WindowEvent::Resized(new_size) => {
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.resize(new_size.width, new_size.height, self.scale_factor);
+                if let Some(renderer) = self.renderer.as_mut()
+                    && let Err(err) =
+                        renderer.resize(new_size.width, new_size.height, self.scale_factor)
+                {
+                    self.fatal_error = Some(err);
+                    event_loop.exit();
                 }
             }
             #[cfg(target_os = "windows")]
@@ -314,7 +376,12 @@ impl ApplicationHandler for WinMacApp {
                         );
                     }
                     let s = win.inner_size();
-                    renderer.resize(s.width, s.height, self.scale_factor);
+                    if let Err(err) = renderer.resize(s.width, s.height, self.scale_factor) {
+                        self.fatal_error = Some(err);
+                        event_loop.exit();
+                        return;
+                    }
+                    windows_native::configure_overlay_window(win);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -397,6 +464,11 @@ impl ApplicationHandler for WinMacApp {
                     match renderer.render(&snap, &self.dot_style, self.world.params.cat_scale) {
                         Ok(()) => {}
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                            // On Windows, Resized already updates dimensions. Rebuild
+                            // even when the swapchain was lost at the same size.
+                            #[cfg(target_os = "windows")]
+                            renderer.reconfigure_surface();
+                            #[cfg(target_os = "macos")]
                             if let Some(win) = self.window.as_ref() {
                                 let s = win.inner_size();
                                 renderer.resize(s.width, s.height, self.scale_factor);
@@ -453,7 +525,11 @@ pub fn run(config: AppConfig, config_path: Option<PathBuf>) -> Result<(), String
             "イベントループを実行できませんでした: {e}",
             "Could not run the event loop: {e}"
         )
-    })
+    })?;
+    match app.fatal_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -468,8 +544,9 @@ mod windows_native {
         UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL},
         UI::WindowsAndMessaging::{
             GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
+            WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_EX_TRANSPARENT,
         },
     };
     use winit::window::Window;
@@ -485,7 +562,7 @@ mod windows_native {
         let hwnd = win32.hwnd.get() as HWND;
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let next = ex
+            let next = (ex & !(WS_EX_APPWINDOW as isize))
                 | (WS_EX_TOOLWINDOW
                     | WS_EX_LAYERED
                     | WS_EX_TRANSPARENT

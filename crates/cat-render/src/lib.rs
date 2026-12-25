@@ -3,6 +3,8 @@ mod pose;
 pub mod procedural;
 pub mod rig;
 mod safe_area;
+#[cfg(any(target_os = "windows", test))]
+pub mod software;
 
 use std::path::Path;
 
@@ -185,6 +187,101 @@ pub struct CatRenderer<'window> {
     external_meta: Option<SpriteSheetMeta>,
 }
 
+// Alpha support is per surface AND adapter. Auto may resolve to Opaque;
+// Inherit is not a promise of transparency for a native swap chain either.
+fn surface_options(
+    caps: &wgpu::SurfaceCapabilities,
+) -> Option<(
+    wgpu::TextureFormat,
+    wgpu::CompositeAlphaMode,
+    wgpu::PresentMode,
+)> {
+    use wgpu::CompositeAlphaMode::{PostMultiplied, PreMultiplied};
+    let alpha = [PreMultiplied, PostMultiplied]
+        .into_iter()
+        .find(|m| caps.alpha_modes.contains(m))?;
+    let format = caps
+        .formats
+        .iter()
+        .copied()
+        .find(|f| !f.is_srgb())
+        .or_else(|| caps.formats.first().copied())?;
+    let present = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+        wgpu::PresentMode::Fifo
+    } else {
+        *caps.present_modes.first()?
+    };
+    Some((format, alpha, present))
+}
+
+fn transparent_device(
+    instance: &wgpu::Instance,
+    surface: &wgpu::Surface<'_>,
+    width_px: u32,
+    height_px: u32,
+) -> Result<(wgpu::Device, wgpu::Queue, wgpu::SurfaceConfiguration), String> {
+    // Keep the low-power preference among viable devices. A laptop's
+    // integrated GPU may expose only Opaque while its other GPU works.
+    let mut adapters = instance.enumerate_adapters(wgpu::Backends::all());
+    adapters.sort_by_key(|a| match a.get_info().device_type {
+        wgpu::DeviceType::IntegratedGpu => 0,
+        wgpu::DeviceType::DiscreteGpu => 1,
+        wgpu::DeviceType::Other => 2,
+        wgpu::DeviceType::VirtualGpu => 3,
+        wgpu::DeviceType::Cpu => 4,
+    });
+    for adapter in adapters {
+        let info = adapter.get_info();
+        let caps = surface.get_capabilities(&adapter);
+        info!(gpu = %info.name, backend = ?info.backend, alpha = ?caps.alpha_modes,
+                "{}", tr!("检查透明合成支持", "透過合成のサポートを確認中", "Checking overlay transparency"));
+        let Some((format, alpha_mode, present_mode)) = surface_options(&caps) else {
+            continue;
+        };
+        let limits = adapter.limits();
+        if width_px.max(height_px) > limits.max_texture_dimension_2d {
+            continue;
+        }
+        let request = adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("cat-cursor-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(limits),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+            },
+            None,
+        );
+        match pollster::block_on(request) {
+            Ok((device, queue)) => {
+                let config = wgpu::SurfaceConfiguration {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    format,
+                    width: width_px.max(1),
+                    height: height_px.max(1),
+                    present_mode,
+                    alpha_mode,
+                    view_formats: vec![],
+                    desired_maximum_frame_latency: 1,
+                };
+                return Ok((device, queue, config));
+            }
+            Err(err) => {
+                warn!(gpu = %info.name, %err, "{}", tr!(
+                    "无法创建绘图设备，尝试其他适配器",
+                    "描画デバイスを作成できないため、別の GPU を試します",
+                    "Could not create the graphics device, trying another adapter"
+                ));
+            }
+        }
+    }
+    Err(tr!(
+        "没有可用于透明叠加的 GPU",
+        "透明なオーバーレイに使用できる GPU がありません",
+        "No usable GPU supports the transparent overlay"
+    )
+    .to_owned())
+}
+
 impl<'window> CatRenderer<'window> {
     pub fn new(
         instance: &wgpu::Instance,
@@ -194,85 +291,24 @@ impl<'window> CatRenderer<'window> {
         scale_factor: f32,
         skin: SkinSource,
     ) -> Result<Self, String> {
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .ok_or_else(|| {
-            tr!(
-                "未找到兼容透明叠加表面的 GPU 适配器",
-                "透明なオーバーレイに対応する GPU が見つかりません",
-                "No GPU supports the transparent overlay"
-            )
-            .to_owned()
-        })?;
+        Self::with_skin_loader(instance, surface, width_px, height_px, scale_factor, || {
+            skin
+        })
+    }
 
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("cat-cursor-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits:
-                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-            },
-            None,
-        ))
-        .map_err(|e| {
-            tr_format!(
-                "创建 wgpu Device 失败: {e}",
-                "wgpu デバイスを作成できませんでした: {e}",
-                "Could not create the wgpu device: {e}"
-            )
-        })?;
-
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| !f.is_srgb())
-            .unwrap_or(caps.formats[0]);
-
-        let alpha_mode = if caps
-            .alpha_modes
-            .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
-        {
-            wgpu::CompositeAlphaMode::PreMultiplied
-        } else if caps
-            .alpha_modes
-            .contains(&wgpu::CompositeAlphaMode::PostMultiplied)
-        {
-            wgpu::CompositeAlphaMode::PostMultiplied
-        } else {
-            warn!(
-                modes = ?caps.alpha_modes,
-                "{}", tr!(
-                    "表面未声明 PreMultiplied/PostMultiplied 透明模式，回退至首个可用模式",
-                    "PreMultiplied と PostMultiplied のいずれも使えないため、利用可能な最初の透過モードを使用します",
-                    "Neither PreMultiplied nor PostMultiplied is available. Using the first supported alpha mode",
-                )
-            );
-            caps.alpha_modes[0]
-        };
+    /// Load large PNG atlases only once, after selecting the rendering backend.
+    pub fn with_skin_loader(
+        instance: &wgpu::Instance,
+        surface: wgpu::Surface<'window>,
+        width_px: u32,
+        height_px: u32,
+        scale_factor: f32,
+        load_skin: impl FnOnce() -> SkinSource,
+    ) -> Result<Self, String> {
+        let (device, queue, config) = transparent_device(instance, &surface, width_px, height_px)?;
+        let format = config.format;
+        let alpha_mode = config.alpha_mode;
         let premultiplied = alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
-
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
-            wgpu::PresentMode::Fifo
-        } else {
-            caps.present_modes[0]
-        };
-
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: width_px.max(1),
-            height: height_px.max(1),
-            present_mode,
-            alpha_mode,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 1,
-        };
         surface.configure(&device, &config);
 
         info!(
@@ -437,7 +473,7 @@ impl<'window> CatRenderer<'window> {
             &sprite_buf,
             (&sprite_sampler_linear, &sprite_sampler_nearest),
             format,
-            skin,
+            load_skin(),
         );
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -549,8 +585,13 @@ impl<'window> CatRenderer<'window> {
         self.scale_factor = s;
         self.reset_motion();
         self.safe_area = SafeArea::default();
-        self.surface.configure(&self.device, &self.config);
+        self.reconfigure_surface();
         self.upload_screen_uniform();
+    }
+
+    /// Rebuild a lost swap chain even if the window size has not changed.
+    pub fn reconfigure_surface(&self) {
+        self.surface.configure(&self.device, &self.config);
     }
 
     /// 设置相对于窗口左上角的可见工作区，单位为逻辑像素。
@@ -609,10 +650,6 @@ impl<'window> CatRenderer<'window> {
         cat_scale: f32,
     ) -> Result<(), wgpu::SurfaceError> {
         let frame = self.surface.get_current_texture()?;
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
         let scale = if cat_scale.is_finite() {
             cat_scale.clamp(0.35, 3.0)
         } else {
@@ -698,6 +735,21 @@ impl<'window> CatRenderer<'window> {
                 .write_buffer(buf, 0, bytemuck::bytes_of(&ripple_u));
         }
 
+        self.present(frame, Some(state));
+        Ok(())
+    }
+
+    /// Prime the swap chain while the Windows overlay is still hidden.
+    #[cfg(target_os = "windows")]
+    pub fn present_transparent_frame(&self) -> Result<(), wgpu::SurfaceError> {
+        self.present(self.surface.get_current_texture()?, None);
+        Ok(())
+    }
+
+    fn present(&self, frame: wgpu::SurfaceTexture, state: Option<&RenderState>) {
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -720,7 +772,7 @@ impl<'window> CatRenderer<'window> {
                 occlusion_query_set: None,
             });
 
-            if state.has_cursor {
+            if let Some(state) = state.filter(|s| s.has_cursor) {
                 pass.set_bind_group(0, &self.screen_bind_group, &[]);
                 pass.set_bind_group(1, &self.sprite_bind_group, &[]);
 
@@ -752,7 +804,6 @@ impl<'window> CatRenderer<'window> {
 
         self.queue.submit(std::iter::once(encoder.finish()));
         frame.present();
-        Ok(())
     }
 }
 
@@ -869,6 +920,53 @@ fn create_skin_resources(
 mod tests {
     use super::*;
     use cat_core::{CatCoat, CatWorld, GlobalInput, PhysicsParams};
+
+    fn caps(modes: Vec<wgpu::CompositeAlphaMode>) -> wgpu::SurfaceCapabilities {
+        wgpu::SurfaceCapabilities {
+            formats: vec![
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                wgpu::TextureFormat::Bgra8Unorm,
+            ],
+            present_modes: vec![wgpu::PresentMode::Immediate, wgpu::PresentMode::Fifo],
+            alpha_modes: modes,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn opaque_integrated_gpu_does_not_mask_transparent_discrete_gpu() {
+        use wgpu::CompositeAlphaMode::*;
+        let gpus = [
+            caps(vec![Opaque]),
+            caps(vec![Opaque, PostMultiplied, PreMultiplied]),
+        ];
+        assert_eq!(
+            gpus.iter().find_map(surface_options),
+            Some((
+                wgpu::TextureFormat::Bgra8Unorm,
+                PreMultiplied,
+                wgpu::PresentMode::Fifo
+            ))
+        );
+        assert_eq!(
+            surface_options(&caps(vec![Opaque, PostMultiplied]))
+                .unwrap()
+                .1,
+            PostMultiplied
+        );
+    }
+
+    #[test]
+    fn unsupported_surfaces_never_become_opaque_overlays() {
+        use wgpu::CompositeAlphaMode::*;
+        for modes in [vec![Opaque], vec![Auto, Inherit], vec![]] {
+            assert!(surface_options(&caps(modes)).is_none());
+        }
+        assert!(surface_options(&wgpu::SurfaceCapabilities::default()).is_none());
+        let mut no_present = caps(vec![PreMultiplied]);
+        no_present.present_modes.clear();
+        assert!(surface_options(&no_present).is_none());
+    }
 
     #[test]
     fn uniform_structs_are_16_byte_aligned() {

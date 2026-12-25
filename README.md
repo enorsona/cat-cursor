@@ -79,7 +79,7 @@ cp config.example.toml config.toml
 
 - **Linux (Hyprland)** 通过 layer-shell 创建鼠标穿透的悬浮层，使用 Hyprland IPC 查询光标位置。点击与滚轮需要相应的 evdev 设备读取权限。使用独立键盘时，只在左键按下或滚动时查询 Ctrl 状态。无法读取指针设备时，仅跟随光标移动。
 - **macOS** 使用 AppKit 的全局鼠标监听器和无边框窗口，支持跨桌面和全屏显示。
-- **Windows** 通过 winit 创建置顶穿透窗口，使用 rdev 接收鼠标事件，以 GetCursorPos 补齐光标位置。
+- **Windows** 通过 winit 创建置顶穿透窗口，使用 rdev 接收鼠标事件，以 GetCursorPos 补齐光标位置。启动时先隐藏窗口，提交第一帧透明画面后再显示。双显卡设备优先使用支持透明合成的低功耗显卡。如果没有可用的透明交换链，会自动使用 Windows 分层窗口。切换显示缩放比例后会重新应用置顶和鼠标穿透样式。
 
 ## License
 

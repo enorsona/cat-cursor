@@ -357,12 +357,34 @@ impl ProceduralCatRig {
     }
 
     pub(super) fn render_scaled(&mut self, state: &RenderState, scale: f32) -> (&[u8], Frame) {
+        // The GPU shader samples straight RGBA.
+        let frame = self.draw(state, scale, |px| {
+            if px[3] != 255 {
+                let scale = 255. / px[3] as f32;
+                for c in &mut px[..3] {
+                    *c = (*c as f32 * scale).round() as u8;
+                }
+            }
+        });
+        (self.output.data(), frame)
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    pub(super) fn render_bgra(
+        &mut self,
+        state: &RenderState,
+        scale: f32,
+    ) -> (tiny_skia::PixmapRef<'_>, Frame) {
+        let frame = self.draw(state, scale, |px| px.swap(0, 2));
+        (self.output.as_ref(), frame)
+    }
+
+    fn draw(&mut self, state: &RenderState, scale: f32, convert: impl Fn(&mut [u8; 4])) -> Frame {
         let p = self.animator.update(state, scale);
         let bones = Skeleton::solve(&p, state.coat);
         self.surface.draw(&mut self.output, &bones, &p, state.coat);
         effects::draw(&mut self.output, &self.surface, &bones, &p, state.coat);
-        // Include the shadow, outline and effects while converting tiny-skia's
-        // premultiplied pixels to straight RGBA for the shader.
+        // Include shadows, outlines and effects in the same pass as pixel conversion.
         const SIDE: usize = RIG_TEX_SIZE as usize;
         let mut first = [SIDE; 2];
         let mut end = [0; 2];
@@ -382,13 +404,8 @@ impl ProceduralCatRig {
             first[1] = first[1].min(y);
             end[0] = end[0].max(x + 1);
             end[1] = end[1].max(y + 1);
-            if px[3] != 255 {
-                let scale = 255. / px[3] as f32;
-                for c in &mut px[..3] {
-                    *c = (*c as f32 * scale).round() as u8;
-                }
-            }
+            convert(px);
         }
-        (self.output.data(), Frame::Rig { first, end })
+        Frame::Rig { first, end }
     }
 }

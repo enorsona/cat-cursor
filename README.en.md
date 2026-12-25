@@ -93,7 +93,7 @@ cp config.example.toml config.toml
 
 - **Linux (Hyprland)** uses layer-shell for a click-through overlay and Hyprland IPC to query the pointer position. Clicks and scrolling require read access to the relevant evdev devices. With a separate keyboard, cat-cursor checks Ctrl only when you press the left button or scroll. If it can't read the pointer device, the cat can only follow the pointer.
 - **macOS** uses AppKit's global mouse event monitors and a borderless window. The cat can follow you across Spaces and into full-screen apps.
-- **Windows** uses winit for an always-on-top, click-through window and rdev for mouse events. It also queries `GetCursorPos` to fill in gaps in pointer tracking.
+- **Windows** uses winit for an always-on-top, click-through window and rdev for mouse events. It also queries `GetCursorPos` to fill in gaps in pointer tracking. The window stays hidden until the first transparent frame is ready. On multi-GPU systems, the app prefers a low-power adapter that supports transparency. If none of the available adapters can present a transparent surface, it uses a Windows layered bitmap. It restores click-through and always-on-top behavior after a DPI change.
 
 ## License
 
