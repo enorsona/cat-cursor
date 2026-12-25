@@ -183,6 +183,13 @@ impl ApplicationHandler for WinMacApp {
             attrs = attrs.with_has_shadow(false);
         }
 
+        // Windows：先隐藏创建，等第一帧透明画面提交后再显示。否则窗口一出现就被
+        // DWM 画上一层不透明的纯白占位底色（白色框体），盖住整个桌面。
+        #[cfg(target_os = "windows")]
+        {
+            attrs = attrs.with_visible(false);
+        }
+
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
@@ -212,7 +219,9 @@ impl ApplicationHandler for WinMacApp {
                 inner_pos.x as f32 / self.scale_factor,
                 inner_pos.y as f32 / self.scale_factor,
             );
-            windows_native::configure_overlay_window(&window);
+            // 注意：Windows 的扩展样式（置顶穿透 / 工具窗口）必须等窗口真正显示之后
+            // 再设置，原因是 winit 在显示窗口时会按自己的 WindowFlags 重写 GWL_EXSTYLE，
+            // 把这里手工加的样式位冲掉。具体调用点见下方 set_visible(true) 之后。
         }
 
         #[cfg(target_os = "macos")]
@@ -269,6 +278,22 @@ impl ApplicationHandler for WinMacApp {
             self.world.params.cat_scale,
             self.config.display.language,
         ));
+
+        // Windows：在窗口仍隐藏时先提交一帧（此时光标尚未就绪，画面完全透明），
+        // 让交换链先建立有效的透明内容，然后再以不抢焦点的形式显示窗口。
+        // 顺序不能颠倒：若窗口先显示、交换链后呈现，DWM 会一直保留一层不透明的
+        // 纯白占位底色（白色框体）盖住整个桌面，直到窗口被隐藏再重新显示为止。
+        #[cfg(target_os = "windows")]
+        {
+            let state = self.world.snapshot();
+            if let Some(renderer) = self.renderer.as_mut() {
+                let _ = renderer.render(&state, &self.dot_style, self.world.params.cat_scale);
+            }
+            window.set_visible(true);
+            // 显示后 winit 已重写过一次 GWL_EXSTYLE，此时再叠加工具窗口 / 置顶 / 穿透样式。
+            windows_native::configure_overlay_window(&window);
+        }
+
         self.window = Some(window);
         self.last_tick = Instant::now();
         info!(
@@ -315,6 +340,8 @@ impl ApplicationHandler for WinMacApp {
                     }
                     let s = win.inner_size();
                     renderer.resize(s.width, s.height, self.scale_factor);
+                    // 缩放比变化时 winit 可能重写 GWL_EXSTYLE，补回置顶穿透样式。
+                    windows_native::configure_overlay_window(win);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -474,7 +501,12 @@ mod windows_native {
     };
     use winit::window::Window;
 
-    /// 设置 WS_EX_TOOLWINDOW（隐藏任务栏和 Alt-Tab）与 WS_EX_TRANSPARENT | WS_EX_LAYERED（穿透）
+    /// 设置 WS_EX_TOOLWINDOW（隐藏任务栏和 Alt-Tab）、WS_EX_LAYERED | WS_EX_TRANSPARENT（鼠标穿透）。
+    ///
+    /// 必须在窗口真正显示（交换链已提交首帧）之后调用：
+    /// - 若窗口在交换链呈现前就显示，DWM 会画一层不透明的白色占位底框并一直保留；
+    /// - winit 显示窗口时会按内部 WindowFlags 重写 GWL_EXSTYLE，提前设置的样式会被冲掉；
+    /// - 穿透需要 WS_EX_LAYERED | WS_EX_TRANSPARENT 同时存在，只加 TRANSPARENT 不生效。
     pub fn configure_overlay_window(window: &Window) {
         let Ok(handle) = window.window_handle() else {
             return;
