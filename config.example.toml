@@ -1,0 +1,48 @@
+# cat-cursor 示例配置
+# 复制为 config.toml 并放在工作目录或 ~/.config/cat-cursor/config.toml
+
+[display]
+show_cat = true
+fps_limit = 60
+
+[dot]
+# 定位圆点模式：
+#   "off"    = 关闭（默认，系统光标未隐藏时最清爽）
+#   "smart"  = 智能淡入（参考 cat-cursor-xi：仅在小猫大幅落后或转圈晕眩时柔和淡入三层定位环）
+#   "always" = 常驻高对比度白芯黑边圆点（适合配合隐藏系统光标使用）
+mode = "off"
+# 定位圆点半径（逻辑像素）
+radius = 4.0
+# 描边宽度（逻辑像素，always 模式生效）
+stroke_width = 1.0
+# 填充色 [R, G, B, A] (0.0 - 1.0)
+fill_rgba = [1.0, 1.0, 1.0, 1.0]
+# 描边色 [R, G, B, A] (0.0 - 1.0)
+stroke_rgba = [0.0, 0.0, 0.0, 1.0]
+
+[cat]
+# 相对于光标定位点的默认锚点偏移（逻辑像素），避免遮挡点击位置
+offset_x = 30.0
+offset_y = 30.0
+# 猫咪缩放倍数（1.0 为默认优雅尺寸，可在 0.35 - 3.0 调整）
+scale = 1.0
+# 弹簧刚度与阻尼
+spring_stiffness = 170.0
+spring_damping = 20.5
+# 静止多少秒后坐下 / 趴下入睡
+sit_after_secs = 1.8
+idle_sleep_secs = 5.5
+
+[skin]
+# 内置实时 3D 骨骼矢量皮肤预设（可在托盘菜单实时热切）：
+#   "black"   = 小黑猫（原版黑猫金眼）
+#   "orange"  = 橘猫条纹（原版橘猫）
+#   "tuxedo"  = 奶牛猫（黑白礼服）
+#   "calico"  = 三花猫
+#   "siamese" = 暹罗猫
+#   "white"   = 白团子（异瞳）
+preset = "black"
+
+# 如需使用外部 PNG 精灵图 + TOML/JSON 帧配置，填写下方路径（留空则使用上方内置矢量皮肤）：
+sprite_png = ""
+sprite_meta = ""
