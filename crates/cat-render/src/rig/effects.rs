@@ -21,6 +21,9 @@ const LIP: Rgb = [107, 81, 76];
 
 struct Brush<'a> {
     pm: &'a mut Pixmap,
+    /// Optional separate layer for `DestinationOver` strokes so the GPU path
+    /// can composite them underneath the body instead of into the same pixmap.
+    back: Option<&'a mut Pixmap>,
     alpha: f32,
     behind: bool,
 }
@@ -48,11 +51,16 @@ impl Brush<'_> {
             color[2],
             (255. * self.alpha) as u8,
         ));
-        if self.behind {
+        let dest_over = self.behind;
+        if dest_over {
             paint.blend_mode = BlendMode::DestinationOver;
         }
+        let pm: &mut Pixmap = match (dest_over, self.back.as_deref_mut()) {
+            (true, Some(back)) => back,
+            _ => self.pm,
+        };
         if width == 0. {
-            self.pm.fill_path(
+            pm.fill_path(
                 &path,
                 &paint,
                 FillRule::Winding,
@@ -66,8 +74,7 @@ impl Brush<'_> {
                 line_join: LineJoin::Round,
                 ..Default::default()
             };
-            self.pm
-                .stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
         }
     }
 
@@ -587,8 +594,33 @@ fn bubble(brush: &mut Brush, head: Vec2, p: &Pose, locale: Locale) {
 }
 
 pub(super) fn draw(pm: &mut Pixmap, layer: &Surface, b: &Skeleton, p: &Pose, coat: CatCoat) {
+    draw_with(pm, None, layer, b, p, coat);
+}
+
+/// Draw facial marks and effects into two transparent layers: `front` is
+/// composited over the body, `back` (DestinationOver strokes) underneath it.
+pub(super) fn draw_layers(
+    front: &mut Pixmap,
+    back: &mut Pixmap,
+    layer: &Surface,
+    b: &Skeleton,
+    p: &Pose,
+    coat: CatCoat,
+) {
+    draw_with(front, Some(back), layer, b, p, coat);
+}
+
+fn draw_with(
+    pm: &mut Pixmap,
+    back: Option<&mut Pixmap>,
+    layer: &Surface,
+    b: &Skeleton,
+    p: &Pose,
+    coat: CatCoat,
+) {
     let mut brush = Brush {
         pm,
+        back,
         alpha: 1.,
         behind: false,
     };
@@ -705,6 +737,7 @@ mod tests {
             let mut pm = Pixmap::new(264, 208).unwrap();
             let mut brush = Brush {
                 pm: &mut pm,
+                back: None,
                 alpha: 1.,
                 behind: false,
             };
@@ -780,6 +813,7 @@ mod tests {
             rig.output.fill(Color::TRANSPARENT);
             let mut brush = Brush {
                 pm: &mut rig.output,
+                back: None,
                 alpha: 1.,
                 behind: false,
             };

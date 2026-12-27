@@ -18,6 +18,57 @@ enum Part {
     Tail,
 }
 
+impl Part {
+    /// Part code shared with the GPU shaders.
+    fn index(self) -> u32 {
+        match self {
+            Part::Body => 0,
+            Part::Head => 1,
+            Part::Ruff => 2,
+            Part::Ear => 3,
+            Part::Leg(i) => 4 + i as u32,
+            Part::Tail => 8,
+        }
+    }
+}
+
+/// Screen-space ellipsoid parameters, recorded once per ball for the GPU field
+/// pass. Matches the `Ball` struct in `rig_field.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct BallGpu {
+    pub c: [f32; 2],
+    pub inv0: [f32; 2],
+    pub inv1: [f32; 2],
+    pub slope: [f32; 2],
+    pub chord: f32,
+    pub depth: f32,
+    pub far_edge: f32,
+    pub along: f32,
+    pub part: u32,
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+    pub pad0: u32,
+    pub pad1: u32,
+    pub pad2: u32,
+}
+
+/// Screen-space floor shadow, recorded for the GPU field pass.
+/// Matches the `Shadow` struct in `rig_field.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct ShadowGpu {
+    pub c: [f32; 2],
+    pub r: f32,
+    pub fade: f32,
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
 #[derive(Clone, Copy)]
 struct Pixel {
     depth: f32,
@@ -38,20 +89,86 @@ const EMPTY: Pixel = Pixel {
 pub(super) struct Surface {
     field: Vec<Pixel>,
     longhair: bool,
+    /// When set, `ellipsoid`/`shadow` only record GPU parameters and the
+    /// per-pixel `field` is computed by the GPU instead of the CPU.
+    gpu: bool,
+    pub(super) balls: Vec<BallGpu>,
+    pub(super) shadows: Vec<ShadowGpu>,
 }
 
 impl Surface {
     pub(super) fn visible(&self, at: Vec3, on_head: bool) -> bool {
+        if self.gpu {
+            return self.probe(at, on_head);
+        }
         let point = screen(at);
         let index = point.y as usize * SIDE + point.x as usize;
         self.field
             .get(index)
             .is_some_and(|px| (on_head && px.part == Part::Head) || px.depth < project(at).z + 0.5)
     }
+
+    /// Evaluate the surface field at one texel from the recorded balls,
+    /// mirroring `ellipsoid` for a single pixel. Used by facial decals when
+    /// the field lives only on the GPU.
+    fn probe(&self, at: Vec3, on_head: bool) -> bool {
+        let point = screen(at);
+        let index = point.y as usize * SIDE + point.x as usize;
+        if index >= SIDE * SIDE {
+            return false;
+        }
+        let ix = (index % SIDE) as i32;
+        let iy = (index / SIDE) as i32;
+        let mut depth = -1e4f32;
+        let mut edge = -1e4f32;
+        let mut part = Part::Body;
+        for ball in &self.balls {
+            if ix < ball.x0 || ix >= ball.x1 || iy < ball.y0 || iy >= ball.y1 {
+                continue;
+            }
+            let d = vec2(
+                (ix as f32 - ball.c[0]) / PIXELS,
+                (iy as f32 - ball.c[1]) / PIXELS,
+            );
+            let grad = vec2(ball.inv0[0], ball.inv0[1]) * d.x
+                + vec2(ball.inv1[0], ball.inv1[1]) * d.y;
+            let norm = grad.dot(d);
+            let e = if norm < 1e-5 {
+                ball.far_edge
+            } else {
+                (1. - norm.sqrt()) * (norm / grad.length_squared()).sqrt()
+            };
+            let first_hit = self.longhair && edge < 0. && e >= 0.;
+            edge = edge.max(e);
+            if e < -2. || (self.longhair && edge >= 0. && e < 0.) {
+                continue;
+            }
+            let near = ball.depth
+                + ball.slope[0] * d.x
+                + ball.slope[1] * d.y
+                + ball.chord * (1. - norm).max(0.).sqrt();
+            if first_hit || near > depth {
+                depth = near;
+                part = match ball.part {
+                    1 => Part::Head,
+                    2 => Part::Ruff,
+                    3 => Part::Ear,
+                    4..=7 => Part::Leg((ball.part - 4) as usize),
+                    8 => Part::Tail,
+                    _ => Part::Body,
+                };
+            }
+        }
+        (on_head && part == Part::Head) || depth < project(at).z + 0.5
+    }
+
     pub(super) fn new() -> Self {
         Self {
             field: vec![EMPTY; SIDE * SIDE],
             longhair: false,
+            gpu: false,
+            balls: Vec::new(),
+            shadows: Vec::new(),
         }
     }
 
@@ -78,15 +195,38 @@ impl Surface {
         let c = screen(center) - Vec2::splat(0.5);
         let extent = (vec2(x.length(), y.length()) + OUTLINE + 3.5) * PIXELS;
         let depth = project(center).z;
+        let far_edge = extent.min_element() / PIXELS - 6.6;
         let start = Self::span(c.x, extent.x);
-        for j in Self::span(c.y, extent.y) {
+        let rows = Self::span(c.y, extent.y);
+        if self.gpu {
+            self.balls.push(BallGpu {
+                c: [c.x, c.y],
+                inv0: [inv.x_axis.x, inv.x_axis.y],
+                inv1: [inv.y_axis.x, inv.y_axis.y],
+                slope: [slope.x, slope.y],
+                chord,
+                depth,
+                far_edge,
+                along,
+                part: part.index(),
+                x0: start.start as i32,
+                y0: rows.start as i32,
+                x1: start.end as i32,
+                y1: rows.end as i32,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            });
+            return;
+        }
+        for j in rows {
             let dy = (j as f32 - c.y) / PIXELS;
             for i in start.clone() {
                 let d = vec2((i as f32 - c.x) / PIXELS, dy);
                 let grad = inv * d;
                 let norm = grad.dot(d);
                 let edge = if norm < 1e-5 {
-                    extent.min_element() / PIXELS - 6.6
+                    far_edge
                 } else {
                     (1. - norm.sqrt()) * (norm / grad.length_squared()).sqrt()
                 };
@@ -117,7 +257,20 @@ impl Surface {
         let r = radius * scale;
         let extent = (r + fade) * PIXELS;
         let start = Self::span(c.x, extent);
-        for j in Self::span(c.y, extent * ELEV_SIN) {
+        let rows = Self::span(c.y, extent * ELEV_SIN);
+        if self.gpu {
+            self.shadows.push(ShadowGpu {
+                c: [c.x, c.y],
+                r,
+                fade,
+                x0: start.start as i32,
+                y0: rows.start as i32,
+                x1: start.end as i32,
+                y1: rows.end as i32,
+            });
+            return;
+        }
+        for j in rows {
             let y = (j as f32 - c.y) / (PIXELS * ELEV_SIN);
             for i in start.clone() {
                 let x = (i as f32 - c.x) / PIXELS;
@@ -282,7 +435,20 @@ impl Surface {
         px.edge + ((smooth - px.edge) * weight).clamp(-0.85, 1.6)
     }
 
+    /// Record the ellipsoids and floor shadows for the GPU field pass without
+    /// rasterizing them on the CPU. The recorded balls are also used by
+    /// `visible` for facial decal occlusion tests.
+    pub(super) fn collect(&mut self, b: &Skeleton, p: &Pose, coat: CatCoat) {
+        self.gpu = true;
+        let ink = Fur::new(b, coat, p);
+        self.longhair = ink.longhair.is_some();
+        self.balls.clear();
+        self.shadows.clear();
+        self.shapes(&ink);
+    }
+
     pub(super) fn draw(&mut self, out: &mut Pixmap, b: &Skeleton, p: &Pose, coat: CatCoat) {
+        self.gpu = false;
         self.field.fill(EMPTY);
         let ink = Fur::new(b, coat, p);
         self.longhair = ink.longhair.is_some();
@@ -515,5 +681,67 @@ impl<'a> Fur<'a> {
                 self.base.lerp(stripe, amount)
             }
         }
+    }
+}
+
+/// Shading inputs for the GPU surface pass. `aux` packs, in order:
+/// - 0..10: five spine bands (center+width, tangent+extent)
+/// - 10..30: four legs, five vec4 each (paw, shoulder, anchor, toe_dir, foot)
+/// - 30..42: ear inverse frames (two mat3 columns)
+/// - 42..81: tail frames (thirteen mat3 columns)
+/// - 81..94: tail joints
+pub(super) struct FurGpu {
+    pub base: Vec3,
+    pub rim: Vec3,
+    pub head: Vec3,
+    pub head_inverse: Mat3,
+    pub pelvis: Vec3,
+    pub back: Vec3,
+    pub chest: Vec3,
+    pub spinner_alpha: f32,
+    pub aux: [[f32; 4]; 94],
+}
+
+pub(super) fn fur_gpu(b: &Skeleton, coat: CatCoat, p: &Pose) -> FurGpu {
+    let fur = Fur::new(b, coat, p);
+    let mut aux = [[0.; 4]; 94];
+    for (i, band) in fur.bands.iter().enumerate() {
+        aux[i * 2] = [band.center.x, band.center.y, band.center.z, band.width];
+        aux[i * 2 + 1] = [band.tangent.x, band.tangent.y, band.tangent.z, band.extent];
+    }
+    for (i, limb) in b.legs.iter().enumerate() {
+        let anchor = b.chest.lerp(b.pelvis, if i < 2 { 0. } else { 1. });
+        let base = 10 + i * 5;
+        aux[base] = [limb.paw.x, limb.paw.y, limb.paw.z, 0.];
+        aux[base + 1] = [limb.shoulder.x, limb.shoulder.y, limb.shoulder.z, 0.];
+        aux[base + 2] = [anchor.x, anchor.y, anchor.z, 0.];
+        aux[base + 3] = [limb.toe_dir.x, limb.toe_dir.y, limb.toe_dir.z, 0.];
+        aux[base + 4] = [limb.foot.x, limb.foot.y, limb.foot.z, 0.];
+    }
+    if let Some(frame) = &fur.longhair {
+        for (e, mat) in frame.ear_inverse.iter().enumerate() {
+            for (c, axis) in [mat.x_axis, mat.y_axis, mat.z_axis].into_iter().enumerate() {
+                aux[30 + e * 3 + c] = [axis.x, axis.y, axis.z, 0.];
+            }
+        }
+        for (i, mat) in frame.tail_frame.iter().enumerate() {
+            for (c, axis) in [mat.x_axis, mat.y_axis, mat.z_axis].into_iter().enumerate() {
+                aux[42 + i * 3 + c] = [axis.x, axis.y, axis.z, 0.];
+            }
+        }
+        for (i, joint) in b.tail.iter().enumerate() {
+            aux[81 + i] = [joint.x, joint.y, joint.z, 0.];
+        }
+    }
+    FurGpu {
+        base: fur.base,
+        rim: fur.rim,
+        head: b.head,
+        head_inverse: fur.head_inverse,
+        pelvis: b.pelvis,
+        back: b.back,
+        chest: b.chest,
+        spinner_alpha: p.spinner.alpha,
+        aux,
     }
 }

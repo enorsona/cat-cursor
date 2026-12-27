@@ -12,7 +12,9 @@ use crate::safe_area::Frame;
 
 mod contacts;
 mod effects;
+mod gpu;
 mod surface;
+pub(crate) use gpu::GpuCatRig;
 use surface::Surface;
 
 pub const RIG_LOGICAL_SIZE: f32 = 224.0;

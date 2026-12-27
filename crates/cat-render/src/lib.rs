@@ -20,7 +20,7 @@ use cat_core::{DotMode, RenderState, SpriteSheetMeta, tr, tr_format};
 use tracing::{info, warn};
 
 use crate::footprints::{Trail, TrailGpu};
-use crate::rig::{ProceduralCatRig, RIG_TEX_SIZE};
+use crate::rig::{GpuCatRig, ProceduralCatRig, RIG_TEX_SIZE};
 use crate::safe_area::{Frame, SafeArea};
 
 /// 定位圆点视觉样式配置（常驻模式为白芯 + 1px 黑色高对比度描边；智能模式为柔和三层同心环）
@@ -242,6 +242,9 @@ pub struct CatRenderer<'window> {
     dot_pipeline: wgpu::RenderPipeline,
 
     rig: ProceduralCatRig,
+    /// GPU compute path for the built-in vector skin; `None` falls back to
+    /// the CPU rasterizer (external sprites, cel models, or no compute GPU).
+    gpu_rig: Option<GpuCatRig>,
     safe_area: SafeArea,
     skin: RenderSkin,
 }
@@ -309,16 +312,26 @@ fn transparent_device(
         if width_px.max(height_px) > limits.max_texture_dimension_2d {
             continue;
         }
-        let request = adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("cat-cursor-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(limits),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-            },
-            None,
-        );
-        match pollster::block_on(request) {
+        // Prefer limits that allow storage buffers and compute shaders for the
+        // GPU cat rig; fall back to WebGL2-level limits (CPU path only).
+        let request = |device_limits: wgpu::Limits| {
+            pollster::block_on(adapter.request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("cat-cursor-device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: device_limits,
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                },
+                None,
+            ))
+        };
+        let created = request(
+            wgpu::Limits::downlevel_defaults().using_resolution(limits.clone()),
+        )
+        .or_else(|_| {
+            request(wgpu::Limits::downlevel_webgl2_defaults().using_resolution(limits))
+        });
+        match created {
             Ok((device, queue)) => {
                 let config = wgpu::SurfaceConfiguration {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -538,6 +551,24 @@ impl<'window> CatRenderer<'window> {
             format,
             load_skin(),
         );
+        let gpu_rig = if matches!(skin, RenderSkin::Builtin)
+            && std::env::var_os("CAT_RIG_CPU").is_none()
+        {
+            let target = sprite_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            match GpuCatRig::new(&device, target) {
+                Ok(rig) => Some(rig),
+                Err(err) => {
+                    warn!(%err, "{}", tr!(
+                        "GPU 矢量渲染不可用，回退到 CPU 光栅化",
+                        "GPU ベクター描画を使用できないため、CPU ラスタライズに戻します",
+                        "GPU vector rendering unavailable, falling back to CPU rasterization"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cat-cursor-pipeline-layout"),
@@ -632,6 +663,7 @@ impl<'window> CatRenderer<'window> {
             ripples,
             dot_pipeline,
             rig: ProceduralCatRig::new(),
+            gpu_rig,
             safe_area: SafeArea::default(),
             skin,
         };
@@ -670,12 +702,15 @@ impl<'window> CatRenderer<'window> {
     /// 跨屏后清除原屏幕的落脚点、动作过渡和边缘留白历史，保留 GPU 资源。
     pub fn reset_motion(&mut self) {
         self.rig.reset_motion();
+        if let Some(gpu) = self.gpu_rig.as_mut() {
+            gpu.reset_motion();
+        }
         self.safe_area.reset_motion();
         self.trail = Trail::default();
     }
 
     pub fn reload_skin(&mut self, skin: SkinSource) {
-        let (tex, bg, meta) = create_skin_resources(
+        let (tex, bg, skin) = create_skin_resources(
             &self.device,
             &self.queue,
             &self.sprite_bind_group_layout,
@@ -686,8 +721,28 @@ impl<'window> CatRenderer<'window> {
         );
         self.sprite_texture = tex;
         self.sprite_bind_group = bg;
+        self.gpu_rig = if matches!(skin, RenderSkin::Builtin)
+            && std::env::var_os("CAT_RIG_CPU").is_none()
+        {
+            let target = self
+                .sprite_texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            match GpuCatRig::new(&self.device, target) {
+                Ok(rig) => Some(rig),
+                Err(err) => {
+                    warn!(%err, "{}", tr!(
+                        "GPU 矢量渲染不可用，回退到 CPU 光栅化",
+                        "GPU ベクター描画を使用できないため、CPU ラスタライズに戻します",
+                        "GPU vector rendering unavailable, falling back to CPU rasterization"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         self.reset_motion();
-        self.skin = meta;
+        self.skin = skin;
     }
 
     pub fn viewport_logical(&self) -> (f32, f32) {
@@ -739,6 +794,11 @@ impl<'window> CatRenderer<'window> {
                     width: meta.frame_width,
                     height: meta.frame_height,
                 }
+            } else if let Some(gpu) = self.gpu_rig.as_mut() {
+                // GPU path: the compute + shade passes write the sprite
+                // texture directly; no CPU rasterization or texture upload.
+                sprite_u.uv_rect = [0.0, 0.0, 1.0, 1.0];
+                gpu.render(&self.device, &self.queue, state, scale)
             } else {
                 let (rgba, bounds) = if let RenderSkin::Cel(cel) = &mut self.skin {
                     cel.render(state, false)
@@ -920,7 +980,10 @@ fn sprite_texture(
 ) -> (wgpu::Texture, wgpu::BindGroup) {
     // Native overlays commonly expose non-sRGB surfaces. Match the input
     // transfer function so the shader does not darken amber eyes and tabby fur.
-    let format = if output.is_srgb() {
+    // The texture itself stays non-sRGB Unorm so the GPU rig can render
+    // sRGB-valued bytes into it; the bind group samples through an sRGB view
+    // when the surface expects one (same result as an sRGB texture format).
+    let sample_format = if output.is_srgb() {
         wgpu::TextureFormat::Rgba8UnormSrgb
     } else {
         wgpu::TextureFormat::Rgba8Unorm
@@ -935,11 +998,17 @@ fn sprite_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
     });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("cat-sprite-view"),
+        format: Some(sample_format),
+        ..Default::default()
+    });
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("sprite-bg"),
         layout,

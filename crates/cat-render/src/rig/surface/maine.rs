@@ -208,8 +208,8 @@ fn band(d: f32, radius: f32, feather: f32) -> f32 {
 // Parallel-transport a transverse axis from the tail base to its tip.
 // Projecting onto the head or camera axes would move the fur as the cat turns.
 pub(super) struct CoatSpace {
-    ear_inverse: [Mat3; 2],
-    tail_frame: [Mat3; 13],
+    pub(super) ear_inverse: [Mat3; 2],
+    pub(super) tail_frame: [Mat3; 13],
 }
 
 impl CoatSpace {
