@@ -382,6 +382,10 @@ mod tests {
                     cat_scale: scale,
                     ..Default::default()
                 });
+                world.set_follow(cat_core::FollowTuning {
+                    keep_distance: 0.,
+                    ..Default::default()
+                });
                 world.coat = cat_core::CatCoat::MaineCoon;
                 world.switch_screen(viewport.0, viewport.1, x, y);
                 let mut rig = ProceduralCatRig::new();

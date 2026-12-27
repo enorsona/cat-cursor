@@ -345,3 +345,38 @@ fn tracked_follow_clears_the_head_when_the_pointer_moves_up_screen() {
         false,
     );
 }
+
+#[test]
+fn tracked_close_follow_clears_the_head_when_the_pointer_moves_up_screen() {
+    pointer_stays_clear_when_moving_up_screen(
+        FollowTuning {
+            track_path: true,
+            fatigue: 0.,
+            keep_distance: 10.,
+            give_way_scale: 0.,
+        },
+        0.5,
+        650.,
+        false,
+    );
+    pointer_stays_clear_when_moving_up_screen(
+        FollowTuning {
+            track_path: true,
+            fatigue: 0.,
+            keep_distance: 10.,
+            give_way_scale: 0.,
+        },
+        0.5,
+        650.,
+        true,
+    );
+    pointer_stays_clear_when_moving_up_screen(
+        FollowTuning {
+            keep_distance: 10.,
+            ..FollowTuning::default()
+        },
+        0.5,
+        650.,
+        false,
+    );
+}

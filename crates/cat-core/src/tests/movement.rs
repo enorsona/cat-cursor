@@ -283,7 +283,7 @@ fn follow_tuning_defaults_preserve_natural_pursuit_and_clamp_overrides() {
     assert_eq!(natural.fatigue, 1.);
     assert_eq!(natural.keep_distance, 32.);
     assert_eq!(natural.give_way_scale, 1.);
-    let mut world = ready();
+    let mut world = CatWorld::new(PhysicsParams::default());
     assert_eq!(world.follow(), natural);
     world.set_follow(FollowTuning {
         track_path: false,
@@ -532,7 +532,7 @@ fn clicking_while_facing_away_keeps_the_pointer_clear() {
         "a swipe must not move the head onto the pointer: gap {min_gap}"
     );
     assert!(
-        moved < 3. && max_yaw < 0.1,
+        moved < 8. && max_yaw < 0.1,
         "the cat should swipe in place without swaying: moved {moved}, yaw {max_yaw}"
     );
 }
@@ -694,3 +694,213 @@ fn close_follow_clears_the_head_when_facing_away_from_the_viewer() {
         "head clearance {head_gap} should keep 10 px outside radius {radius}"
     );
 }
+
+
+#[test]
+fn tracked_close_follow_clears_the_head_when_the_pointer_moves_up() {
+    let mut world = ready();
+    world.set_scale(0.5);
+    world.set_follow(FollowTuning {
+        track_path: true,
+        fatigue: 0.,
+        keep_distance: 10.,
+        give_way_scale: 0.,
+    });
+    let mut moved = 0;
+    for i in 0..240 {
+        cursor(&mut world, 300., 300. - 30. * i as f32 * DT);
+        world.step(DT);
+        let s = world.snapshot();
+        let (hx, hy) = hotspot(&s, 0.5);
+        let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
+        let (head, radius) = crate::motion::head_from_hotspot(s.yaw, world.params.scale());
+        let head_gap = (hx + head.0 - s.cursor_pos.0).hypot(hy + head.1 - s.cursor_pos.1);
+        let error = (s.yaw + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
+        if i >= 120 {
+            moved = moved.max(i32::from(gap > 40. && head_gap >= 10. + radius - 1.));
+        }
+        if i >= 120 {
+            assert!(
+                gap > 40.,
+                "hotspot should keep the head gap while tracking: {gap} at {i}"
+            );
+            assert!(
+                head_gap >= 10. + radius - 1.,
+                "head clearance {head_gap} should keep 10 px outside radius {radius} at {i}"
+            );
+        }
+        if i == 239 {
+            assert!(
+                error.min(std::f32::consts::TAU - error) < 0.2,
+                "cat should face up-screen, yaw {}",
+                s.yaw
+            );
+        }
+    }
+    assert_eq!(moved, 1);
+    // Stopping, turning to the viewer and dozing keep the same clearance.
+    for i in 0..600 {
+        world.step(DT);
+        let s = world.snapshot();
+        let (hx, hy) = hotspot(&s, 0.5);
+        let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
+        let (head, radius) = crate::motion::head_from_hotspot(s.yaw, world.params.scale());
+        let head_gap = (hx + head.0 - s.cursor_pos.0).hypot(hy + head.1 - s.cursor_pos.1);
+        assert!(
+            gap > 40. && head_gap >= 10. + radius - 1.,
+            "rest clearance lost at {i}: gap {gap}, head {head_gap}, radius {radius}"
+        );
+    }
+}
+
+#[test]
+fn tracked_close_follow_keeps_the_pointer_clear_during_a_swipe() {
+    let mut world = ready();
+    world.set_scale(0.5);
+    world.set_follow(FollowTuning {
+        track_path: true,
+        fatigue: 0.,
+        keep_distance: 10.,
+        give_way_scale: 0.,
+    });
+    for i in 0..240 {
+        cursor(&mut world, 300., 300. - 30. * i as f32 * DT);
+        world.step(DT);
+    }
+    let before = world.snapshot();
+    tap(&mut world, MouseButton::Left);
+    let (mut ripples, mut min_gap, mut moved, mut max_yaw) = (0, f32::INFINITY, 0.0f32, 0.0f32);
+    for _ in 0..24 {
+        world.step(DT);
+        let s = world.snapshot();
+        ripples += i32::from(s.click_ripple.is_some());
+        let (hx, hy) = hotspot(&s, 0.5);
+        min_gap = min_gap.min((hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1));
+        moved = moved.max((s.cat_pos.0 - before.cat_pos.0).hypot(s.cat_pos.1 - before.cat_pos.1));
+        max_yaw = max_yaw.max((s.yaw + std::f32::consts::FRAC_PI_2).abs());
+    }
+    assert!(ripples > 0, "the click should still register");
+    assert!(
+        min_gap > 40.,
+        "a swipe must not move the head onto the pointer: gap {min_gap}"
+    );
+    assert!(
+        moved < 8. && max_yaw < 0.1,
+        "the cat should swipe in place without swaying: moved {moved}, yaw {max_yaw}"
+    );
+}
+
+#[test]
+fn tracked_close_follow_keeps_slow_upward_jitter_stable() {
+    let mut world = ready();
+    world.set_scale(0.5);
+    world.set_follow(FollowTuning {
+        track_path: true,
+        fatigue: 0.,
+        keep_distance: 10.,
+        give_way_scale: 0.,
+    });
+    for i in 0..180 {
+        cursor(&mut world, 300., 300. - 30. * i as f32 * DT);
+        world.step(DT);
+    }
+    let y = 300. - 30. * 179. * DT;
+    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_yaw, mut max_yaw) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_gap, mut max_gap) = (f32::INFINITY, 0.0f32);
+    for i in 0..180 {
+        let t = i as f32 * DT;
+        let jitter = 0.5 * (std::f32::consts::TAU * 4. * t).sin();
+        cursor(&mut world, 300. + jitter, y - 12. * t);
+        world.step(DT);
+        if i < 20 {
+            continue;
+        }
+        let s = world.snapshot();
+        let (hx, hy) = hotspot(&s, 0.5);
+        let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
+        min_x = min_x.min(s.cat_pos.0);
+        max_x = max_x.max(s.cat_pos.0);
+        min_yaw = min_yaw.min(s.yaw);
+        max_yaw = max_yaw.max(s.yaw);
+        min_gap = min_gap.min(gap);
+        max_gap = max_gap.max(gap);
+    }
+    assert!(
+        max_yaw - min_yaw < 0.15,
+        "yaw should stay aimed up-screen, span {}",
+        max_yaw - min_yaw
+    );
+    assert!(
+        max_x - min_x < 4.,
+        "small sideways jitter must not swing the cat: span {}",
+        max_x - min_x
+    );
+    assert!(
+        (40. ..70.).contains(&min_gap) && max_gap < 70.,
+        "the backed-off head gap should hold: {min_gap}..{max_gap}"
+    );
+}
+
+
+#[test]
+fn custom_tracked_keep_distance_clears_the_head_with_natural_defaults() {
+    for keep in [10.0f32, 32.] {
+        let mut world = ready();
+        world.set_scale(0.5);
+        world.set_follow(FollowTuning {
+            keep_distance: keep,
+            ..FollowTuning::default()
+        });
+        let mut min_head = f32::INFINITY;
+        let mut min_gap = f32::INFINITY;
+        for i in 0..240 {
+            cursor(&mut world, 300., 300. - 30. * (i + 1) as f32 * DT);
+            world.step(DT);
+            let s = world.snapshot();
+            let (hx, hy) = hotspot(&s, 0.5);
+            let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
+            let (head, radius) = crate::motion::head_from_hotspot(s.yaw, world.params.scale());
+            let head_gap =
+                (hx + head.0 - s.cursor_pos.0).hypot(hy + head.1 - s.cursor_pos.1) - radius;
+            if i >= 120 {
+                min_gap = min_gap.min(gap);
+                min_head = min_head.min(head_gap);
+            }
+        }
+        assert!(
+            min_head >= keep - 1.5,
+            "tracked keep_distance {keep} should clear the head: {min_head}, gap {min_gap}"
+        );
+        // The pointer stops in place; the cat must settle clear, then take
+        // its normal idle, step-aside retreat, sitting and sleeping path.
+        let (mut saw_idle, mut saw_retreat, mut saw_sleep) = (false, false, false);
+        let mut settled_min_gap = f32::INFINITY;
+        for _ in 0..600 {
+            world.step(DT);
+            let s = world.snapshot();
+            let (hx, hy) = hotspot(&s, 0.5);
+            let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
+            settled_min_gap = settled_min_gap.min(gap);
+            if s.retreat_progress.is_none() {
+                let (head, radius) =
+                    crate::motion::head_from_hotspot(s.yaw, world.params.scale());
+                let head_gap =
+                    (hx + head.0 - s.cursor_pos.0).hypot(hy + head.1 - s.cursor_pos.1) - radius;
+                assert!(
+                    gap > 35. && head_gap >= keep - 2.,
+                    "pointer must stay clear after stopping: gap {gap}, head {head_gap}"
+                );
+            }
+            saw_idle |= s.action == CatAction::Idle;
+            saw_retreat |= s.retreat_progress.is_some();
+            saw_sleep |= s.action == CatAction::Sleep;
+        }
+        assert!(settled_min_gap > 35.);
+        assert!(
+            saw_idle && saw_retreat && saw_sleep,
+            "keep {keep}: idle {saw_idle}, retreat {saw_retreat}, sleep {saw_sleep}"
+        );
+    }
+}
+

@@ -169,17 +169,17 @@ impl Pursuit {
         let distance = (0.8 * self.remaining + 0.2 * gap) / size;
         let keep = tuning.keep_distance.max(0.);
         let room = (keep - 18. * drive).clamp(0., keep) * smooth(0., 75., pointer_speed);
-        // Clear the projected head as well as the paw hotspot. Fade the
-        // extra back-off out as the requested gap approaches zero so a
-        // resting pointer still lets the cat approach naturally.
+        // Clear the projected head as well as the paw hotspot. The
+        // configured distance stays a real minimum while moving and resting,
+        // so pacing slows down before the head reaches the pointer.
         let base = room * size;
         let endpoint = self.path.back().copied().unwrap_or(before);
-        let gap = if base > 0.01 {
-            let wanted = keep_offset(endpoint - self.at, base, yaw, params.scale()).len();
-            base + (wanted - base).max(0.) * smooth(0., 12., base)
+        let wanted = if keep > 0.01 {
+            keep_offset(endpoint - self.at, keep, yaw, params.scale()).len()
         } else {
             0.
         };
+        let gap = base.max(wanted);
         let room = gap / size;
         let d = (distance - room).max(0.);
         let pace = d * (1.14 + 1.74 * drive) + (34. + 64. * drive) * smooth(0., 16., d);
@@ -195,9 +195,15 @@ impl Pursuit {
         // shortcut suddenly put the cursor within reach.
         self.speed = self.speed.min(limit).min(self.remaining.max(0.) / 0.14);
         let creep = (32. * size).min(0.4 * movement.slow);
-        let mut travel =
-            (self.speed * dt).max((self.remaining - room * size).clamp(0., creep * dt));
+        // The configured clearance is a stopping boundary: never let the
+        // speed carry the route endpoint past it, and settle to rest there so
+        // idle, retreat and sleep can follow.
+        let room_left = (self.remaining - gap).max(0.);
+        let mut travel = (self.speed * dt).max(room_left.min(creep * dt)).min(room_left);
         travel = travel.min(limit * dt);
+        if room_left <= 1e-4 {
+            self.speed = 0.;
+        }
         while let Some(&next) = self.path.front() {
             let leg = next - self.at;
             let length = leg.len();

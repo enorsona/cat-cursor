@@ -53,9 +53,11 @@ impl MovementProfile {
     }
 }
 
-/// User-tunable pursuit behaviour. The defaults reproduce the natural
-/// trailing follow; setting `track_path = false` with `give_way_scale = 0` and a
-/// high `run` speed restores the original close-follow feel.
+/// User-tunable pursuit behaviour. Path tracking keeps the natural trailing
+/// pacing while preserving `keep_distance` (including the projected head);
+/// setting `track_path = false` with `give_way_scale = 0` and a high `run`
+/// speed restores the original close-follow feel. `keep_distance = 0` keeps
+/// the original tight follow.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FollowTuning {
     /// Follow the recorded pointer path with room/energy pacing. `false`
@@ -63,7 +65,8 @@ pub struct FollowTuning {
     pub track_path: bool,
     /// 0 = never tires; 1 = default fatigue build-up.
     pub fatigue: f32,
-    /// Base distance (logical pixels) kept behind a moving pointer.
+    /// Minimum distance (logical pixels) from the pointer to the paw hotspot
+    /// and projected head; `0` restores the original tight follow.
     pub keep_distance: f32,
     /// Multiplier for the distance stepped aside when the pointer is near.
     /// `0` disables the retreat completely and restores the original idle
@@ -79,6 +82,14 @@ impl Default for FollowTuning {
             keep_distance: 32.0,
             give_way_scale: 1.0,
         }
+    }
+}
+
+impl FollowTuning {
+    /// Whether `keep_distance` is an always-on clearance, including the
+    /// projected head. `0` restores the original tight follow.
+    pub(crate) fn keeps_clearance(self) -> bool {
+        self.keep_distance > 0.01
     }
 }
 

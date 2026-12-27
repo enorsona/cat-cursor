@@ -4,8 +4,15 @@ const DT: f32 = 1. / 60.;
 fn cursor(world: &mut CatWorld, x: f32, y: f32) {
     world.push_input(GlobalInput::PointerMove { x, y });
 }
+fn tight() -> FollowTuning {
+    FollowTuning {
+        keep_distance: 0.,
+        ..FollowTuning::default()
+    }
+}
 fn ready() -> CatWorld {
     let mut world = CatWorld::new(PhysicsParams::default());
+    world.set_follow(tight());
     cursor(&mut world, 300., 300.);
     world
 }
@@ -79,6 +86,7 @@ fn projected_paw_reaches_the_cursor_and_respects_user_scale_and_offset() {
             anchor_offset: offset,
             ..Default::default()
         });
+        world.set_follow(tight());
         cursor(&mut world, 100., 200.);
         let s = world.snapshot();
         assert!(s.has_cursor);
@@ -671,6 +679,7 @@ fn top_corners_settle_without_a_perpetual_turn() {
                 cat_scale: scale,
                 ..Default::default()
             });
+            world.set_follow(tight());
             change_screen(&mut world, x, y);
             let state = tick(&mut world, 340);
             assert_eq!(state.action, CatAction::Sleep, "{scale} {x} {y}");
@@ -963,6 +972,7 @@ fn a_pointer_that_doubles_back_does_not_send_the_cat_to_the_old_tip() {
 fn fast_circle_takes_a_shortcut_without_jumping_or_replaying_the_loop() {
     for fps in [30, 60, 120, 240] {
         let mut w = CatWorld::new(PhysicsParams::default());
+        w.set_follow(tight());
         let mut prev: Option<(f32, f32)> = None;
         let mut travel = 0.;
         let mut started_retreat = false;

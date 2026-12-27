@@ -889,12 +889,16 @@ impl CatWorld {
         }
     }
 
+    fn follows_close(&self) -> bool {
+        self.follow.keeps_clearance()
+    }
+
     /// In direct close follow, a pointer ahead of the cat can still be closer
     /// along the facing direction than the configured clearance (for example
     /// after an action pulled the cat in). The target then sits behind the
     /// cat; back away while keeping the facing instead of turning around.
     fn needs_back_off(&self, target: Point) -> bool {
-        if self.follow.track_path || !(self.follow.keep_distance > 0.01) {
+        if !self.follows_close() {
             return false;
         }
         let scale = self.params.scale();
@@ -915,6 +919,27 @@ impl CatWorld {
         forward < desired - 0.5 && (target - hotspot).dot(direction) < -0.5
     }
 
+    /// Keep the live pointer outside the configured head and paw clearance
+    /// even when the pursuit route stops short or has already been consumed.
+    fn clear_pointer(&self, guide: Point, follow_away: Point, scale: f32) -> Point {
+        if !self.follows_close() {
+            return guide;
+        }
+        let keep = self.follow.keep_distance;
+        let pointer = self.pointer.pos;
+        let outside = self.motion.hotspot(scale) - pointer;
+        let length = outside.len();
+        if length <= 0.5 {
+            return pointer + follow_away;
+        }
+        let away = outside * (1. / length);
+        let wanted = keep_offset(away * -1., keep, self.motion.yaw, scale).len();
+        if (guide - pointer).len() + 1e-3 >= wanted {
+            return guide;
+        }
+        pointer + away * wanted
+    }
+
     /// Choose a moving paw target independently of the gaze and click point.
     fn steer(&mut self, dt: f32, velocity: Point, hold: f32) -> (Point, Point) {
         use CatAction::*;
@@ -931,10 +956,10 @@ impl CatWorld {
             self.follow_velocity =
                 self.follow_velocity + (velocity - self.follow_velocity) * ease(dt, 0.10);
         }
-        // Direct close follow treats the pointer clearance as the final step
-        // for every action branch, including swipes, drags and gestures: the
+        // Close follow treats the pointer clearance as the final step for
+        // every action branch, including swipes, drags and gestures: the
         // target never lands on the pointer just because an action wants it.
-        let follow_away = if !self.follow.track_path && self.follow.keep_distance > 0.01 {
+        let follow_away = if self.follows_close() {
             let keep = self.follow.keep_distance;
             let wanted = if self.follow_velocity.len() > 0.3 {
                 keep_offset(self.follow_velocity, keep, self.motion.yaw, scale)
@@ -969,7 +994,7 @@ impl CatWorld {
             && self.paws.queue.is_empty()
             && self.shake.center.is_none()
             && hold == 0.
-            && (self.target() - self.motion.pos).len() < 100. * scale
+            && (self.target() - self.motion.pos).len() < 100. * scale + self.follow_offset.len()
             && (arriving || (!self.pursuit.active() && self.idle > pause && self.motion.settled()))
         {
             if self.follow.give_way_scale > 0.01 {
@@ -1013,7 +1038,7 @@ impl CatWorld {
                 .as_ref()
                 .map(Runtime::personality)
                 .unwrap_or_default();
-            let guide = self.pursuit.advance(
+            let (guide, pursuit_speed) = self.pursuit.advance(
                 dt,
                 &self.params,
                 self.motion.movement,
@@ -1025,7 +1050,7 @@ impl CatWorld {
             if self.pursuit.active() {
                 self.idle = 0.;
             }
-            guide
+            (self.clear_pointer(guide, follow_away, scale), pursuit_speed)
         };
         (self.target() + (guide - self.pointer.pos), speed)
     }

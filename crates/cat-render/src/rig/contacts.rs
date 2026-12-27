@@ -151,6 +151,10 @@ mod tests {
     #[test]
     fn contact_corrections_preserve_the_probe_and_backstep_support() {
         let mut world = CatWorld::new(PhysicsParams::default());
+        world.set_follow(cat_core::FollowTuning {
+            keep_distance: 0.,
+            ..Default::default()
+        });
         world.push_input(cat_core::GlobalInput::PointerMove { x: 300., y: 300. });
         let mut animator = super::super::Animator::default();
         let mut lifted = [false; 4];
