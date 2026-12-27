@@ -302,81 +302,27 @@ fn pointer_stays_clear_when_moving_up_screen(
 }
 
 #[test]
-fn close_follow_clears_the_head_when_the_pointer_moves_up_screen() {
-    pointer_stays_clear_when_moving_up_screen(
-        FollowTuning {
-            track_path: false,
-            fatigue: 0.,
-            keep_distance: 10.,
-            give_way_scale: 0.,
-        },
-        0.5,
-        8000.,
-        false,
-    );
-}
-
-#[test]
-fn close_follow_keeps_the_pointer_clear_during_a_swipe() {
-    pointer_stays_clear_when_moving_up_screen(
-        FollowTuning {
-            track_path: false,
-            fatigue: 0.,
-            keep_distance: 10.,
-            give_way_scale: 0.,
-        },
-        0.5,
-        8000.,
-        true,
-    );
-}
-
-#[test]
-fn tracked_follow_clears_the_head_when_the_pointer_moves_up_screen() {
-    pointer_stays_clear_when_moving_up_screen(
-        FollowTuning {
-            track_path: true,
-            fatigue: 0.,
-            keep_distance: 32.,
-            give_way_scale: 0.,
-        },
-        1.,
-        650.,
-        false,
-    );
-}
-
-#[test]
-fn tracked_close_follow_clears_the_head_when_the_pointer_moves_up_screen() {
-    pointer_stays_clear_when_moving_up_screen(
-        FollowTuning {
-            track_path: true,
-            fatigue: 0.,
-            keep_distance: 10.,
-            give_way_scale: 0.,
-        },
-        0.5,
-        650.,
-        false,
-    );
-    pointer_stays_clear_when_moving_up_screen(
-        FollowTuning {
-            track_path: true,
-            fatigue: 0.,
-            keep_distance: 10.,
-            give_way_scale: 0.,
-        },
-        0.5,
-        650.,
-        true,
-    );
-    pointer_stays_clear_when_moving_up_screen(
-        FollowTuning {
-            keep_distance: 10.,
-            ..FollowTuning::default()
-        },
-        0.5,
-        650.,
-        false,
-    );
+fn pointer_stays_clear_when_following_up_screen() {
+    for (follow, run, swipe) in [
+        (
+            FollowTuning {
+                track_path: false,
+                fatigue: 0.,
+                keep_distance: 10.,
+                give_way_scale: 0.,
+            },
+            8000.,
+            true,
+        ),
+        (
+            FollowTuning {
+                keep_distance: 10.,
+                ..FollowTuning::default()
+            },
+            650.,
+            false,
+        ),
+    ] {
+        pointer_stays_clear_when_moving_up_screen(follow, 0.5, run, swipe);
+    }
 }

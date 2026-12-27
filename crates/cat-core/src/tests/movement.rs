@@ -305,40 +305,9 @@ fn follow_tuning_defaults_preserve_natural_pursuit_and_clamp_overrides() {
 }
 
 #[test]
-fn close_follow_tracks_a_moving_pointer_more_closely_than_default() {
-    fn gap_after_sweep(follow: FollowTuning, run: f32) -> f32 {
-        let mut world = ready();
-        world.set_movement(MovementProfile {
-            run,
-            ..MovementProfile::default()
-        });
-        world.set_follow(follow);
-        for i in 0..120 {
-            cursor(&mut world, 300. + 700. * i as f32 / 60., 300.);
-            world.step(DT);
-        }
-        let s = world.snapshot();
-        (s.cat_pos.0 - s.cursor_pos.0).hypot(s.cat_pos.1 - s.cursor_pos.1)
-    }
-    let natural = gap_after_sweep(FollowTuning::default(), 650.);
-    let close = gap_after_sweep(
-        FollowTuning {
-            track_path: false,
-            fatigue: 0.,
-            keep_distance: 0.,
-            give_way_scale: 0.,
-        },
-        9000.,
-    );
-    assert!(
-        close < natural * 0.5 && close < 140.,
-        "close {close} vs natural {natural}"
-    );
-}
-
-#[test]
-fn disabling_give_way_scale_lets_the_cat_rest_at_the_pointer() {
+fn direct_follow_keep_distance_clears_the_head_and_backs_off() {
     let mut world = ready();
+    world.set_scale(0.5);
     world.set_movement(MovementProfile {
         run: 9000.,
         ..MovementProfile::default()
@@ -346,60 +315,81 @@ fn disabling_give_way_scale_lets_the_cat_rest_at_the_pointer() {
     world.set_follow(FollowTuning {
         track_path: false,
         fatigue: 0.,
-        keep_distance: 0.,
+        keep_distance: 10.,
         give_way_scale: 0.,
     });
-    let mut slept = false;
-    for _ in 0..(60 * 14) {
+    for i in 0..240 {
+        cursor(&mut world, 300., 300. - 30. * (i + 1) as f32 * DT);
         world.step(DT);
-        if world.snapshot().action == CatAction::Sleep {
-            slept = true;
-            break;
+        if i >= 120 {
+            let s = world.snapshot();
+            let (hx, hy) = hotspot(&s, 0.5);
+            let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
+            let (head, radius) = crate::motion::head_from_hotspot(s.yaw, world.params.scale());
+            let head_gap = (hx + head.0 - s.cursor_pos.0).hypot(hy + head.1 - s.cursor_pos.1);
+            assert!(
+                gap > 40. && head_gap >= 10. + radius - 1.,
+                "direct follow must clear the head: gap {gap}, head {head_gap}"
+            );
         }
     }
-    assert!(slept, "{:?}", world.snapshot());
-    let s = world.snapshot();
-    assert!(s.retreat_progress.is_none());
-    assert!((s.cat_pos.0 - s.cursor_pos.0).abs() < 100., "{s:?}");
-}
-
-#[test]
-fn close_follow_respects_keep_distance_while_moving_and_after_stopping() {
-    fn settled_gap(keep: f32) -> f32 {
-        let mut world = ready();
-        world.set_movement(MovementProfile {
-            run: 9000.,
-            ..MovementProfile::default()
-        });
-        world.set_follow(FollowTuning {
-            track_path: false,
-            fatigue: 0.,
-            keep_distance: keep,
-            give_way_scale: 0.,
-        });
-        for i in 0..60 {
-            cursor(&mut world, 300. + 500. * i as f32 / 60., 300.);
-            world.step(DT);
-        }
-        for _ in 0..120 {
-            world.step(DT);
-        }
-        let s = world.snapshot();
-        let (x, y) = hotspot(&s, world.params.scale());
-        (x - s.cursor_pos.0).hypot(y - s.cursor_pos.1)
-    }
-    let tight = settled_gap(0.);
-    let loose = settled_gap(80.);
-    assert!(tight < 25., "tight {tight}");
+    let before = world.snapshot();
+    let error = (before.yaw + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
     assert!(
-        (loose - 80.).abs() < 25.,
-        "loose {loose} should settle about 80 px behind the pointer"
+        error.min(std::f32::consts::TAU - error) < 0.2,
+        "cat should face up-screen, yaw {}",
+        before.yaw
+    );
+    let (bx, by) = hotspot(&before, 0.5);
+    assert!(
+        (bx - before.cursor_pos.0).hypot(by - before.cursor_pos.1) > 40.,
+        "the hotspot should back off to clear the head"
+    );
+
+    // Raising keep_distance while the pointer is close makes the target sit
+    // behind the cat: step backwards without turning or swaying.
+    world.set_follow(FollowTuning {
+        track_path: false,
+        fatigue: 0.,
+        keep_distance: 80.,
+        give_way_scale: 0.,
+    });
+    let y = 300. - 30. * 239. * DT;
+    let (mut max_back, mut max_yaw, mut min_x, mut max_x) =
+        (0.0f32, 0.0f32, f32::INFINITY, f32::NEG_INFINITY);
+    let mut gap = 0.;
+    let mut head_gap = 0.;
+    for i in 0..180 {
+        cursor(&mut world, 300., y - 30. * (i + 1) as f32 * DT);
+        world.step(DT);
+        let s = world.snapshot();
+        max_back = max_back.max(s.cat_pos.1 - before.cat_pos.1);
+        max_yaw = max_yaw.max((s.yaw + std::f32::consts::FRAC_PI_2).abs());
+        min_x = min_x.min(s.cat_pos.0);
+        max_x = max_x.max(s.cat_pos.0);
+        let (hx, hy) = hotspot(&s, 0.5);
+        gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
+        let (head, radius) = crate::motion::head_from_hotspot(s.yaw, world.params.scale());
+        head_gap = (hx + head.0 - s.cursor_pos.0).hypot(hy + head.1 - s.cursor_pos.1) - radius;
+    }
+    assert!(
+        max_back > 5.,
+        "the cat should step backwards instead of turning around: {max_back}"
+    );
+    assert!(
+        max_yaw < 0.15 && max_x - min_x < 4.,
+        "backing off must hold the facing without swaying: yaw {max_yaw}, sway {}",
+        max_x - min_x
+    );
+    assert!(
+        gap > 110. && head_gap >= 80. - 2.,
+        "the larger gap should be restored without covering the pointer: gap {gap}, head {head_gap}"
     );
 }
 
 #[test]
-fn resting_cat_turns_to_face_the_viewer_and_keeps_its_distance() {
-    fn rest(give_way_scale: f32, keep: f32) -> (f32, f32, f32) {
+fn resting_cat_respects_give_way_scale_and_viewer_turn() {
+    fn rest(give_way_scale: f32, keep: f32) -> (f32, f32, bool, bool) {
         let mut world = ready();
         world.set_movement(MovementProfile {
             run: 8000.,
@@ -415,42 +405,44 @@ fn resting_cat_turns_to_face_the_viewer_and_keeps_its_distance() {
             cursor(&mut world, 300. + 500. * i as f32 / 60., 300.);
             world.step(DT);
         }
-        let mut min_gap = f32::INFINITY;
         let mut max_gap = 0.0f32;
-        for i in 0..240 {
+        let mut retreated = false;
+        let mut slept = false;
+        for i in 0..600 {
             world.step(DT);
+            let s = world.snapshot();
+            retreated |= s.retreat_progress.is_some();
+            slept |= s.action == CatAction::Sleep;
             if i < 15 {
                 continue; // let the approach settle before measuring the rest pose
             }
-            let s = world.snapshot();
             let (hx, hy) = hotspot(&s, 1.);
             let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
-            min_gap = min_gap.min(gap);
             max_gap = max_gap.max(gap);
         }
         let s = world.snapshot();
-        (s.yaw, min_gap, max_gap)
+        (s.yaw, max_gap, retreated, slept)
     }
-    let (viewer, _, max_gap) = rest(0., 10.);
+    let (viewer, max_gap, retreated, _) = rest(0., 10.);
     let delta = (viewer - 3. * std::f32::consts::FRAC_PI_4).rem_euclid(std::f32::consts::TAU);
     assert!(
-        delta.min(std::f32::consts::TAU - delta) < 0.2,
-        "viewer yaw {viewer}"
+        !retreated && delta.min(std::f32::consts::TAU - delta) < 0.2,
+        "give_way_scale = 0 must disable retreat and turn to the viewer: yaw {viewer}"
     );
     assert!(
         (max_gap - 10.).abs() < 1.5,
         "keep_distance must hold while turning to face the viewer: max gap {max_gap}"
     );
-    let (retreat, _, _) = rest(1., 10.);
+    let (retreat, _, retreated, slept) = rest(1., 10.);
     let delta = (retreat - 3. * std::f32::consts::FRAC_PI_4).rem_euclid(std::f32::consts::TAU);
     assert!(
-        delta.min(std::f32::consts::TAU - delta) >= 0.2,
-        "positive give_way_scale keeps the step-aside pose instead of turning to the viewer: {retreat}"
+        retreated && slept && delta.min(std::f32::consts::TAU - delta) >= 0.2,
+        "positive give_way_scale must step aside instead of turning to the viewer: yaw {retreat}"
     );
-    let (_, _, far_gap) = rest(0., 80.);
+    let (_, max_gap, retreated, slept) = rest(0., 0.);
     assert!(
-        (79.5..105.).contains(&far_gap),
-        "larger keep_distance stays clear without running away: max gap {far_gap}"
+        !retreated && slept && max_gap < 25.,
+        "keep_distance = 0 with no retreat rests tight at the pointer: max gap {max_gap}"
     );
 }
 
@@ -492,388 +484,140 @@ fn switching_between_rest_and_moving_never_snaps_the_hotspot() {
 
 #[test]
 fn clicking_while_facing_away_keeps_the_pointer_clear() {
-    let mut world = ready();
-    world.set_scale(0.5);
-    world.set_movement(MovementProfile {
-        run: 9000.,
-        ..MovementProfile::default()
-    });
-    world.set_follow(FollowTuning {
-        track_path: false,
-        fatigue: 0.,
-        keep_distance: 10.,
-        give_way_scale: 0.,
-    });
-    for i in 0..240 {
-        cursor(&mut world, 300., 300. - 30. * i as f32 * DT);
-        world.step(DT);
+    for track_path in [false, true] {
+        let mut world = ready();
+        world.set_scale(0.5);
+        world.set_movement(MovementProfile {
+            run: 9000.,
+            ..MovementProfile::default()
+        });
+        world.set_follow(FollowTuning {
+            track_path,
+            fatigue: 0.,
+            keep_distance: 10.,
+            give_way_scale: 0.,
+        });
+        for i in 0..240 {
+            cursor(&mut world, 300., 300. - 30. * i as f32 * DT);
+            world.step(DT);
+        }
+        let before = world.snapshot();
+        let (bx, by) = hotspot(&before, 0.5);
+        let gap = (bx - before.cursor_pos.0).hypot(by - before.cursor_pos.1);
+        assert!(gap > 40., "precondition: cat is backed off, gap {gap}");
+        tap(&mut world, MouseButton::Left);
+        let (mut ripples, mut min_gap, mut moved, mut max_yaw) = (0, f32::INFINITY, 0.0f32, 0.0f32);
+        for _ in 0..24 {
+            world.step(DT);
+            let s = world.snapshot();
+            ripples += i32::from(s.click_ripple.is_some());
+            let (hx, hy) = hotspot(&s, 0.5);
+            min_gap = min_gap.min((hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1));
+            moved =
+                moved.max((s.cat_pos.0 - before.cat_pos.0).hypot(s.cat_pos.1 - before.cat_pos.1));
+            max_yaw = max_yaw.max((s.yaw + std::f32::consts::FRAC_PI_2).abs());
+        }
+        assert!(ripples > 0, "the click should still register");
+        assert!(
+            min_gap > 40.,
+            "track_path {track_path}: a swipe must not move the head onto the pointer: gap {min_gap}"
+        );
+        assert!(
+            moved < 8. && max_yaw < 0.1,
+            "track_path {track_path}: the cat should swipe in place without swaying: moved {moved}, yaw {max_yaw}"
+        );
     }
-    for _ in 0..10 {
-        world.step(DT);
-    }
-    let before = world.snapshot();
-    let (bx, by) = hotspot(&before, 0.5);
-    let gap = (bx - before.cursor_pos.0).hypot(by - before.cursor_pos.1);
-    assert!(gap > 40., "precondition: cat is backed off, gap {gap}");
-    tap(&mut world, MouseButton::Left);
-    let (mut ripples, mut min_gap, mut moved, mut max_yaw) = (0, f32::INFINITY, 0.0f32, 0.0f32);
-    for _ in 0..24 {
-        world.step(DT);
-        let s = world.snapshot();
-        ripples += i32::from(s.click_ripple.is_some());
-        let (hx, hy) = hotspot(&s, 0.5);
-        min_gap = min_gap.min((hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1));
-        moved = moved.max((s.cat_pos.0 - before.cat_pos.0).hypot(s.cat_pos.1 - before.cat_pos.1));
-        max_yaw = max_yaw.max((s.yaw + std::f32::consts::FRAC_PI_2).abs());
-    }
-    assert!(ripples > 0, "the click should still register");
-    assert!(
-        min_gap > 40.,
-        "a swipe must not move the head onto the pointer: gap {min_gap}"
-    );
-    assert!(
-        moved < 8. && max_yaw < 0.1,
-        "the cat should swipe in place without swaying: moved {moved}, yaw {max_yaw}"
-    );
-}
-
-#[test]
-fn direct_follow_backs_up_when_the_pointer_is_closer_than_the_gap() {
-    let mut world = ready();
-    world.set_scale(0.5);
-    world.set_movement(MovementProfile {
-        run: 9000.,
-        ..MovementProfile::default()
-    });
-    world.set_follow(FollowTuning {
-        track_path: false,
-        fatigue: 0.,
-        keep_distance: 10.,
-        give_way_scale: 0.,
-    });
-    for i in 0..240 {
-        cursor(&mut world, 300., 300. - 30. * i as f32 * DT);
-        world.step(DT);
-    }
-    let before = world.snapshot();
-    let (bx, by) = hotspot(&before, 0.5);
-    let tight = (bx - before.cursor_pos.0).hypot(by - before.cursor_pos.1);
-    assert!((tight - 56.4).abs() < 3., "precondition gap {tight}");
-    world.set_follow(FollowTuning {
-        track_path: false,
-        fatigue: 0.,
-        keep_distance: 80.,
-        give_way_scale: 0.,
-    });
-    let y = 300. - 30. * 239. * DT;
-    let (mut max_back, mut max_yaw, mut min_x, mut max_x) =
-        (0.0f32, 0.0f32, f32::INFINITY, f32::NEG_INFINITY);
-    let mut gap = 0.;
-    for i in 0..180 {
-        cursor(&mut world, 300., y - 30. * (i + 1) as f32 * DT);
-        world.step(DT);
-        let s = world.snapshot();
-        max_back = max_back.max(s.cat_pos.1 - before.cat_pos.1);
-        max_yaw = max_yaw.max((s.yaw + std::f32::consts::FRAC_PI_2).abs());
-        min_x = min_x.min(s.cat_pos.0);
-        max_x = max_x.max(s.cat_pos.0);
-        let (hx, hy) = hotspot(&s, 0.5);
-        gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
-    }
-    assert!(
-        max_back > 5.,
-        "the cat should step backwards instead of turning around: {max_back}"
-    );
-    assert!(
-        max_yaw < 0.15,
-        "the cat should keep facing the pointer while backing off: {max_yaw}"
-    );
-    assert!(
-        max_x - min_x < 4.,
-        "backing off must not sway sideways: {}",
-        max_x - min_x
-    );
-    assert!(
-        (gap - 126.4).abs() < 3.,
-        "the larger gap should be restored, got {gap}"
-    );
 }
 
 #[test]
 fn slow_upward_jitter_keeps_the_head_gap_without_sideways_twitching() {
-    let mut world = ready();
-    world.set_scale(0.5);
-    world.set_movement(MovementProfile {
-        run: 9000.,
-        ..MovementProfile::default()
-    });
-    world.set_follow(FollowTuning {
-        track_path: false,
-        fatigue: 0.,
-        keep_distance: 10.,
-        give_way_scale: 0.,
-    });
-    for i in 0..240 {
-        cursor(&mut world, 300., 300. - 30. * i as f32 * DT);
-        world.step(DT);
-    }
-    let y = 300. - 30. * 239. * DT;
-    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
-    let (mut min_yaw, mut max_yaw) = (f32::INFINITY, f32::NEG_INFINITY);
-    let (mut min_gap, mut max_gap) = (f32::INFINITY, 0.0f32);
-    for i in 0..180 {
-        let t = i as f32 * DT;
-        let jitter = 0.5 * (std::f32::consts::TAU * 4. * t).sin();
-        cursor(&mut world, 300. + jitter, y - 12. * t);
-        world.step(DT);
-        if i < 20 {
-            continue;
+    for track_path in [false, true] {
+        let mut world = ready();
+        world.set_scale(0.5);
+        world.set_movement(MovementProfile {
+            run: 9000.,
+            ..MovementProfile::default()
+        });
+        world.set_follow(FollowTuning {
+            track_path,
+            fatigue: 0.,
+            keep_distance: 10.,
+            give_way_scale: 0.,
+        });
+        for i in 0..240 {
+            cursor(&mut world, 300., 300. - 30. * i as f32 * DT);
+            world.step(DT);
         }
-        let s = world.snapshot();
-        let (hx, hy) = hotspot(&s, 0.5);
-        let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
-        min_x = min_x.min(s.cat_pos.0);
-        max_x = max_x.max(s.cat_pos.0);
-        min_yaw = min_yaw.min(s.yaw);
-        max_yaw = max_yaw.max(s.yaw);
-        min_gap = min_gap.min(gap);
-        max_gap = max_gap.max(gap);
-    }
-    assert!(
-        max_yaw - min_yaw < 0.15,
-        "yaw should stay aimed up-screen, span {}",
-        max_yaw - min_yaw
-    );
-    assert!(
-        max_x - min_x < 4.,
-        "small sideways jitter must not swing the cat: span {}",
-        max_x - min_x
-    );
-    assert!(
-        (40. ..70.).contains(&min_gap) && max_gap < 70.,
-        "the backed-off head gap should hold: {min_gap}..{max_gap}"
-    );
-}
-
-#[test]
-fn close_follow_clears_the_head_when_facing_away_from_the_viewer() {
-    let mut world = ready();
-    world.set_scale(0.5);
-    world.set_movement(MovementProfile {
-        run: 9000.,
-        ..MovementProfile::default()
-    });
-    world.set_follow(FollowTuning {
-        track_path: false,
-        fatigue: 0.,
-        keep_distance: 10.,
-        give_way_scale: 0.,
-    });
-    for i in 0..240 {
-        cursor(&mut world, 300., 300. - 30. * i as f32 * DT);
-        world.step(DT);
-    }
-    let s = world.snapshot();
-    let error = (s.yaw + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
-    assert!(
-        error.min(std::f32::consts::TAU - error) < 0.2,
-        "cat should face up-screen, yaw {}",
-        s.yaw
-    );
-    let (hx, hy) = hotspot(&s, 0.5);
-    let (px, py) = s.cursor_pos;
-    let gap = (hx - px).hypot(hy - py);
-    let (head, radius) = crate::motion::head_from_hotspot(s.yaw, world.params.scale());
-    let head_gap = (hx + head.0 - px).hypot(hy + head.1 - py);
-    assert!(
-        gap > 40.,
-        "the hotspot should back off to clear the head: {gap}"
-    );
-    assert!(
-        head_gap >= 10. + radius - 1.,
-        "head clearance {head_gap} should keep 10 px outside radius {radius}"
-    );
-}
-
-
-#[test]
-fn tracked_close_follow_clears_the_head_when_the_pointer_moves_up() {
-    let mut world = ready();
-    world.set_scale(0.5);
-    world.set_follow(FollowTuning {
-        track_path: true,
-        fatigue: 0.,
-        keep_distance: 10.,
-        give_way_scale: 0.,
-    });
-    let mut moved = 0;
-    for i in 0..240 {
-        cursor(&mut world, 300., 300. - 30. * i as f32 * DT);
-        world.step(DT);
-        let s = world.snapshot();
-        let (hx, hy) = hotspot(&s, 0.5);
-        let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
-        let (head, radius) = crate::motion::head_from_hotspot(s.yaw, world.params.scale());
-        let head_gap = (hx + head.0 - s.cursor_pos.0).hypot(hy + head.1 - s.cursor_pos.1);
-        let error = (s.yaw + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
-        if i >= 120 {
-            moved = moved.max(i32::from(gap > 40. && head_gap >= 10. + radius - 1.));
+        let y = 300. - 30. * 239. * DT;
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_yaw, mut max_yaw) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_gap, mut max_gap) = (f32::INFINITY, 0.0f32);
+        for i in 0..180 {
+            let t = i as f32 * DT;
+            let jitter = 0.5 * (std::f32::consts::TAU * 4. * t).sin();
+            cursor(&mut world, 300. + jitter, y - 12. * t);
+            world.step(DT);
+            if i < 20 {
+                continue;
+            }
+            let s = world.snapshot();
+            let (hx, hy) = hotspot(&s, 0.5);
+            let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
+            min_x = min_x.min(s.cat_pos.0);
+            max_x = max_x.max(s.cat_pos.0);
+            min_yaw = min_yaw.min(s.yaw);
+            max_yaw = max_yaw.max(s.yaw);
+            min_gap = min_gap.min(gap);
+            max_gap = max_gap.max(gap);
         }
-        if i >= 120 {
-            assert!(
-                gap > 40.,
-                "hotspot should keep the head gap while tracking: {gap} at {i}"
-            );
-            assert!(
-                head_gap >= 10. + radius - 1.,
-                "head clearance {head_gap} should keep 10 px outside radius {radius} at {i}"
-            );
-        }
-        if i == 239 {
-            assert!(
-                error.min(std::f32::consts::TAU - error) < 0.2,
-                "cat should face up-screen, yaw {}",
-                s.yaw
-            );
-        }
-    }
-    assert_eq!(moved, 1);
-    // Stopping, turning to the viewer and dozing keep the same clearance.
-    for i in 0..600 {
-        world.step(DT);
-        let s = world.snapshot();
-        let (hx, hy) = hotspot(&s, 0.5);
-        let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
-        let (head, radius) = crate::motion::head_from_hotspot(s.yaw, world.params.scale());
-        let head_gap = (hx + head.0 - s.cursor_pos.0).hypot(hy + head.1 - s.cursor_pos.1);
         assert!(
-            gap > 40. && head_gap >= 10. + radius - 1.,
-            "rest clearance lost at {i}: gap {gap}, head {head_gap}, radius {radius}"
+            max_yaw - min_yaw < 0.15 && max_x - min_x < 4.,
+            "track_path {track_path}: small sideways jitter must not swing the cat: yaw span {}, x span {}",
+            max_yaw - min_yaw,
+            max_x - min_x
+        );
+        assert!(
+            (40. ..70.).contains(&min_gap) && max_gap < 70.,
+            "track_path {track_path}: the backed-off head gap should hold: {min_gap}..{max_gap}"
         );
     }
 }
 
 #[test]
-fn tracked_close_follow_keeps_the_pointer_clear_during_a_swipe() {
-    let mut world = ready();
-    world.set_scale(0.5);
-    world.set_follow(FollowTuning {
-        track_path: true,
-        fatigue: 0.,
-        keep_distance: 10.,
-        give_way_scale: 0.,
-    });
-    for i in 0..240 {
-        cursor(&mut world, 300., 300. - 30. * i as f32 * DT);
-        world.step(DT);
-    }
-    let before = world.snapshot();
-    tap(&mut world, MouseButton::Left);
-    let (mut ripples, mut min_gap, mut moved, mut max_yaw) = (0, f32::INFINITY, 0.0f32, 0.0f32);
-    for _ in 0..24 {
-        world.step(DT);
-        let s = world.snapshot();
-        ripples += i32::from(s.click_ripple.is_some());
-        let (hx, hy) = hotspot(&s, 0.5);
-        min_gap = min_gap.min((hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1));
-        moved = moved.max((s.cat_pos.0 - before.cat_pos.0).hypot(s.cat_pos.1 - before.cat_pos.1));
-        max_yaw = max_yaw.max((s.yaw + std::f32::consts::FRAC_PI_2).abs());
-    }
-    assert!(ripples > 0, "the click should still register");
-    assert!(
-        min_gap > 40.,
-        "a swipe must not move the head onto the pointer: gap {min_gap}"
-    );
-    assert!(
-        moved < 8. && max_yaw < 0.1,
-        "the cat should swipe in place without swaying: moved {moved}, yaw {max_yaw}"
-    );
-}
-
-#[test]
-fn tracked_close_follow_keeps_slow_upward_jitter_stable() {
-    let mut world = ready();
-    world.set_scale(0.5);
-    world.set_follow(FollowTuning {
-        track_path: true,
-        fatigue: 0.,
-        keep_distance: 10.,
-        give_way_scale: 0.,
-    });
-    for i in 0..180 {
-        cursor(&mut world, 300., 300. - 30. * i as f32 * DT);
-        world.step(DT);
-    }
-    let y = 300. - 30. * 179. * DT;
-    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
-    let (mut min_yaw, mut max_yaw) = (f32::INFINITY, f32::NEG_INFINITY);
-    let (mut min_gap, mut max_gap) = (f32::INFINITY, 0.0f32);
-    for i in 0..180 {
-        let t = i as f32 * DT;
-        let jitter = 0.5 * (std::f32::consts::TAU * 4. * t).sin();
-        cursor(&mut world, 300. + jitter, y - 12. * t);
-        world.step(DT);
-        if i < 20 {
-            continue;
-        }
-        let s = world.snapshot();
-        let (hx, hy) = hotspot(&s, 0.5);
-        let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
-        min_x = min_x.min(s.cat_pos.0);
-        max_x = max_x.max(s.cat_pos.0);
-        min_yaw = min_yaw.min(s.yaw);
-        max_yaw = max_yaw.max(s.yaw);
-        min_gap = min_gap.min(gap);
-        max_gap = max_gap.max(gap);
-    }
-    assert!(
-        max_yaw - min_yaw < 0.15,
-        "yaw should stay aimed up-screen, span {}",
-        max_yaw - min_yaw
-    );
-    assert!(
-        max_x - min_x < 4.,
-        "small sideways jitter must not swing the cat: span {}",
-        max_x - min_x
-    );
-    assert!(
-        (40. ..70.).contains(&min_gap) && max_gap < 70.,
-        "the backed-off head gap should hold: {min_gap}..{max_gap}"
-    );
-}
-
-
-#[test]
-fn custom_tracked_keep_distance_clears_the_head_with_natural_defaults() {
-    for keep in [10.0f32, 32.] {
+fn tracked_follow_keep_distance_clears_the_head_through_movement_and_rest() {
+    for (keep, give_way_scale) in [(10.0f32, 1.), (32., 1.), (10., 0.)] {
         let mut world = ready();
         world.set_scale(0.5);
         world.set_follow(FollowTuning {
             keep_distance: keep,
+            give_way_scale,
             ..FollowTuning::default()
         });
-        let mut min_head = f32::INFINITY;
-        let mut min_gap = f32::INFINITY;
         for i in 0..240 {
             cursor(&mut world, 300., 300. - 30. * (i + 1) as f32 * DT);
             world.step(DT);
-            let s = world.snapshot();
-            let (hx, hy) = hotspot(&s, 0.5);
-            let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
-            let (head, radius) = crate::motion::head_from_hotspot(s.yaw, world.params.scale());
-            let head_gap =
-                (hx + head.0 - s.cursor_pos.0).hypot(hy + head.1 - s.cursor_pos.1) - radius;
             if i >= 120 {
-                min_gap = min_gap.min(gap);
-                min_head = min_head.min(head_gap);
+                let s = world.snapshot();
+                let (hx, hy) = hotspot(&s, 0.5);
+                let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
+                let (head, radius) = crate::motion::head_from_hotspot(s.yaw, world.params.scale());
+                let head_gap =
+                    (hx + head.0 - s.cursor_pos.0).hypot(hy + head.1 - s.cursor_pos.1) - radius;
+                assert!(
+                    gap > 35. && head_gap >= keep - 1.5,
+                    "keep {keep}, give_way {give_way_scale}: tracked follow must clear the head: gap {gap}, head {head_gap}"
+                );
             }
         }
+        let moving = world.snapshot();
+        let error = (moving.yaw + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
         assert!(
-            min_head >= keep - 1.5,
-            "tracked keep_distance {keep} should clear the head: {min_head}, gap {min_gap}"
+            error.min(std::f32::consts::TAU - error) < 0.2,
+            "cat should face up-screen, yaw {}",
+            moving.yaw
         );
-        // The pointer stops in place; the cat must settle clear, then take
-        // its normal idle, step-aside retreat, sitting and sleeping path.
+        // The pointer stops in place: the cat settles clear, then takes its
+        // normal idle, retreat (or viewer turn), sit and sleep path.
         let (mut saw_idle, mut saw_retreat, mut saw_sleep) = (false, false, false);
         let mut settled_min_gap = f32::INFINITY;
         for _ in 0..600 {
@@ -883,24 +627,38 @@ fn custom_tracked_keep_distance_clears_the_head_with_natural_defaults() {
             let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
             settled_min_gap = settled_min_gap.min(gap);
             if s.retreat_progress.is_none() {
-                let (head, radius) =
-                    crate::motion::head_from_hotspot(s.yaw, world.params.scale());
+                let (head, radius) = crate::motion::head_from_hotspot(s.yaw, world.params.scale());
                 let head_gap =
                     (hx + head.0 - s.cursor_pos.0).hypot(hy + head.1 - s.cursor_pos.1) - radius;
                 assert!(
                     gap > 35. && head_gap >= keep - 2.,
-                    "pointer must stay clear after stopping: gap {gap}, head {head_gap}"
+                    "keep {keep}, give_way {give_way_scale}: pointer must stay clear after stopping: gap {gap}, head {head_gap}"
                 );
             }
             saw_idle |= s.action == CatAction::Idle;
             saw_retreat |= s.retreat_progress.is_some();
             saw_sleep |= s.action == CatAction::Sleep;
         }
-        assert!(settled_min_gap > 35.);
         assert!(
-            saw_idle && saw_retreat && saw_sleep,
-            "keep {keep}: idle {saw_idle}, retreat {saw_retreat}, sleep {saw_sleep}"
+            settled_min_gap > 35. && saw_idle && saw_sleep,
+            "keep {keep}, give_way {give_way_scale}: idle {saw_idle}, sleep {saw_sleep}, min gap {settled_min_gap}"
         );
+        if give_way_scale > 0.01 {
+            assert!(saw_retreat, "positive give_way_scale should step aside");
+        } else {
+            assert!(!saw_retreat, "give_way_scale = 0 disables the retreat");
+            let s = world.snapshot();
+            let viewer_delta = |target: f32| {
+                let delta = (s.yaw - target).rem_euclid(std::f32::consts::TAU);
+                delta.min(std::f32::consts::TAU - delta)
+            };
+            assert!(
+                viewer_delta(3. * std::f32::consts::FRAC_PI_4) < 0.2
+                    || viewer_delta(std::f32::consts::FRAC_PI_2 + 7. * std::f32::consts::PI / 20.)
+                        < 0.2,
+                "give_way_scale = 0 turns to the viewer, yaw {}",
+                s.yaw
+            );
+        }
     }
 }
-

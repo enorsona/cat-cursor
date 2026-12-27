@@ -199,7 +199,9 @@ impl Pursuit {
         // speed carry the route endpoint past it, and settle to rest there so
         // idle, retreat and sleep can follow.
         let room_left = (self.remaining - gap).max(0.);
-        let mut travel = (self.speed * dt).max(room_left.min(creep * dt)).min(room_left);
+        let mut travel = (self.speed * dt)
+            .max(room_left.min(creep * dt))
+            .min(room_left);
         travel = travel.min(limit * dt);
         if room_left <= 1e-4 {
             self.speed = 0.;
