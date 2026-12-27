@@ -1,6 +1,9 @@
 //! Inspect the actual composited texture, including the outline, at 2x.
-use cat_core::{CatAction, CatCoat, CatWorld, PhysicsParams, RenderState};
-use cat_render::rig::{ProceduralCatRig, RIG_TEX_SIZE};
+use cat_core::{
+    CatAction, CatCoat, CatWorld, FollowTuning, GlobalInput, MouseButton, MovementProfile,
+    PhysicsParams, RenderState,
+};
+use cat_render::rig::{GROUND_Y, ProceduralCatRig, RIG_TEX_SIZE};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 fn frame(action: CatAction, yaw: f32, phase: f32) -> Vec<u8> {
@@ -237,4 +240,108 @@ fn extended_plume_fits_at_full_stride_in_both_directions() {
             "margin {long} vs {short} at {yaw}"
         );
     }
+}
+
+fn pointer_stays_clear_when_moving_up_screen(
+    follow: FollowTuning,
+    cat_scale: f32,
+    run: f32,
+    swipe: bool,
+) {
+    let mut world = CatWorld::new(PhysicsParams::default());
+    world.push_input(GlobalInput::PointerMove { x: 300., y: 300. });
+    world.set_scale(cat_scale);
+    world.set_movement(MovementProfile {
+        run,
+        ..MovementProfile::default()
+    });
+    world.set_follow(follow);
+    for i in 0..240 {
+        world.push_input(GlobalInput::PointerMove {
+            x: 300.,
+            y: 300. - 100. * i as f32 / 60.,
+        });
+        world.step(1. / 60.);
+    }
+    if swipe {
+        world.push_input(GlobalInput::MouseDown(MouseButton::Left));
+        world.push_input(GlobalInput::MouseUp(MouseButton::Left));
+        for _ in 0..12 {
+            world.step(1. / 60.);
+        }
+    }
+    let state = world.snapshot();
+    let angle_error = (state.yaw + FRAC_PI_2).rem_euclid(TAU);
+    assert!(
+        angle_error.min(TAU - angle_error) < 0.2,
+        "cat should face up-screen, yaw {}",
+        state.yaw
+    );
+    let mut rig = ProceduralCatRig::new();
+    let pixels = rig.render_frame(&state);
+    let side = RIG_TEX_SIZE as f32;
+    let origin = [side * 0.5, GROUND_Y * 2.];
+    let texels_per_pixel = 2. / cat_scale;
+    let px = origin[0] + (state.cursor_pos.0 - state.cat_pos.0) * texels_per_pixel;
+    let py = origin[1] + (state.cursor_pos.1 - state.cat_pos.1) * texels_per_pixel;
+    let radius = (2. * texels_per_pixel).round() as i32;
+    let mut covered = 0;
+    let mut total = 0;
+    for y in (py.round() as i32 - radius)..=(py.round() as i32 + radius) {
+        for x in (px.round() as i32 - radius)..=(px.round() as i32 + radius) {
+            if x < 0 || y < 0 || x >= RIG_TEX_SIZE as i32 || y >= RIG_TEX_SIZE as i32 {
+                continue;
+            }
+            total += 1;
+            let i = (y as usize * RIG_TEX_SIZE as usize + x as usize) * 4;
+            covered += usize::from(pixels[i + 3] > 0);
+        }
+    }
+    assert!(total > 0, "pointer should project inside the rig texture");
+    assert_eq!(covered, 0, "{covered}/{total} pointer texels are covered");
+}
+
+#[test]
+fn close_follow_clears_the_head_when_the_pointer_moves_up_screen() {
+    pointer_stays_clear_when_moving_up_screen(
+        FollowTuning {
+            track_path: false,
+            fatigue: 0.,
+            keep_distance: 10.,
+            give_way_scale: 0.,
+        },
+        0.5,
+        8000.,
+        false,
+    );
+}
+
+#[test]
+fn close_follow_keeps_the_pointer_clear_during_a_swipe() {
+    pointer_stays_clear_when_moving_up_screen(
+        FollowTuning {
+            track_path: false,
+            fatigue: 0.,
+            keep_distance: 10.,
+            give_way_scale: 0.,
+        },
+        0.5,
+        8000.,
+        true,
+    );
+}
+
+#[test]
+fn tracked_follow_clears_the_head_when_the_pointer_moves_up_screen() {
+    pointer_stays_clear_when_moving_up_screen(
+        FollowTuning {
+            track_path: true,
+            fatigue: 0.,
+            keep_distance: 32.,
+            give_way_scale: 0.,
+        },
+        1.,
+        650.,
+        false,
+    );
 }

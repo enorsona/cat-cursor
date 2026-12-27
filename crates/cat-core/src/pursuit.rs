@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use crate::behavior::Personality;
-use crate::motion::{Point, ease, smooth};
+use crate::motion::{Point, ease, keep_offset, smooth};
 use crate::{FollowTuning, MovementProfile, PhysicsParams};
 
 #[derive(Debug, Clone)]
@@ -144,6 +144,7 @@ impl Pursuit {
         pointer_speed: f32,
         personality: Personality,
         tuning: FollowTuning,
+        yaw: f32,
     ) -> (Point, Point) {
         let before = self.at;
         let drive = self.energy(personality);
@@ -168,6 +169,18 @@ impl Pursuit {
         let distance = (0.8 * self.remaining + 0.2 * gap) / size;
         let keep = tuning.keep_distance.max(0.);
         let room = (keep - 18. * drive).clamp(0., keep) * smooth(0., 75., pointer_speed);
+        // Clear the projected head as well as the paw hotspot. Fade the
+        // extra back-off out as the requested gap approaches zero so a
+        // resting pointer still lets the cat approach naturally.
+        let base = room * size;
+        let endpoint = self.path.back().copied().unwrap_or(before);
+        let gap = if base > 0.01 {
+            let wanted = keep_offset(endpoint - self.at, base, yaw, params.scale()).len();
+            base + (wanted - base).max(0.) * smooth(0., 12., base)
+        } else {
+            0.
+        };
+        let room = gap / size;
         let d = (distance - room).max(0.);
         let pace = d * (1.14 + 1.74 * drive) + (34. + 64. * drive) * smooth(0., 16., d);
         let desired =

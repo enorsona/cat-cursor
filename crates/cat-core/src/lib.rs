@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 pub const MODEL_SCALE: f32 = 1.16;
 /// 22° 正交俯视时地面纵向投影的缩短比例。
 pub const ELEV_SIN: f32 = 0.374_606_6;
+/// 22° 正交俯视时高度方向的投影比例。
+pub const ELEV_COS: f32 = 0.927_183_9;
 /// 从身体地面原点到拍击落点，包括爪尖长度。
 pub const PAW_REACH: f32 = 41.8;
 

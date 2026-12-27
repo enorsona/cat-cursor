@@ -4,7 +4,8 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::ops::{Add, Mul, Sub};
 
 use crate::{
-    CatAction, ELEV_SIN, MODEL_SCALE, MovementMode, MovementProfile, PAW_REACH, PhysicsParams,
+    CatAction, ELEV_COS, ELEV_SIN, MODEL_SCALE, MovementMode, MovementProfile, PAW_REACH,
+    PhysicsParams,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -153,6 +154,50 @@ impl Retreat {
             FRAC_PI_4
         }
     }
+}
+
+// The rendered head sits above and slightly behind the paw hotspot. These
+// approximate the procedural rig's idle/walk projection (in model units,
+// multiplied by the same scale as `Motion::reach`) and enclose the head plus
+// ears, including the outline.
+const HEAD_FORWARD: f32 = 25.;
+const HEAD_HEIGHT: f32 = 52.;
+const HEAD_RADIUS: f32 = 38.;
+
+/// Screen offset of the projected head centre from the paw hotspot, and the
+/// radius of a circle enclosing the head and ears.
+pub(crate) fn head_from_hotspot(yaw: f32, scale: f32) -> (Point, f32) {
+    let dir = Point::heading(yaw);
+    let offset = Point(
+        (HEAD_FORWARD - PAW_REACH) * dir.0 * scale,
+        ((HEAD_FORWARD - PAW_REACH) * dir.1 * ELEV_SIN - HEAD_HEIGHT * ELEV_COS) * scale,
+    );
+    (offset, HEAD_RADIUS * scale)
+}
+
+/// Offset from the pointer to the paw hotspot target. `u` points from the
+/// cat towards the pointer and is normalized here. Both the hotspot and the
+/// projected head/ears stay at least `keep` away from the pointer.
+pub(crate) fn keep_offset(u: Point, keep: f32, yaw: f32, scale: f32) -> Point {
+    if !(keep > 0.01) {
+        return Point::default();
+    }
+    let length = u.len();
+    if length <= 1e-4 {
+        return Point::default();
+    }
+    let u = u * (1. / length);
+    let (head, radius) = head_from_hotspot(yaw, scale);
+    let goal = keep + radius;
+    let along = head.dot(u);
+    let perpendicular = (head - u * along).len();
+    let reach = if perpendicular >= goal {
+        0.
+    } else {
+        (goal * goal - perpendicular * perpendicular).sqrt()
+    };
+    let gap = keep.max(along + reach);
+    u * -gap
 }
 
 #[derive(Clone, Debug, Default)]
@@ -477,6 +522,7 @@ impl Motion {
         velocity: Point,
         focus: Point,
         action: CatAction,
+        back_off: bool,
     ) {
         let scale = params.scale();
         // Config reload may replace params directly rather than calling set_scale.
@@ -502,7 +548,14 @@ impl Motion {
             let steps = (dt / 0.006).ceil().max(1.) as u32;
             for i in 1..=steps {
                 let goal = self.aim + (target - self.aim) * (i as f32 / steps as f32);
-                self.follow(dt / steps as f32, params, goal, input_vel, turn_limit);
+                self.follow(
+                    dt / steps as f32,
+                    params,
+                    goal,
+                    input_vel,
+                    turn_limit,
+                    back_off,
+                );
             }
         }
         // This final screen-space bound also covers turning, drag, wheel,
@@ -515,6 +568,13 @@ impl Motion {
             let forward = Point::heading(self.yaw).dot(step) / step.len().max(1e-6);
             let reverse = self.movement.reverse.min(limit);
             reverse + (limit - reverse) * smooth(0., 0.8, forward)
+        } else {
+            limit
+        };
+        // Backing away from a pointer that is closer than the configured
+        // spacing uses the skin's reverse speed instead of sprinting.
+        let limit = if back_off && !retreating {
+            limit.min(self.movement.reverse)
         } else {
             limit
         };
@@ -617,6 +677,7 @@ impl Motion {
         target: Point,
         velocity: Point,
         turn_limit: Option<f32>,
+        back_off: bool,
     ) {
         let scale = params.scale();
         let error = (target - self.pos).floor(scale);
@@ -642,11 +703,16 @@ impl Motion {
             }
         } else if self.reversing {
             self.desired_yaw = velocity.angle();
+        } else if back_off {
+            // The target is behind the facing direction only because the
+            // spacing needs to grow. Hold the heading and back away instead
+            // of turning around toward the target.
+            self.desired_yaw = self.yaw;
         } else if self.hold < 0.3 && predicted.len() > (0.45 - 0.25 * anticipation) * PAW_REACH {
             self.desired_yaw = predicted.angle();
         }
 
-        if self.turn.is_none() {
+        if self.turn.is_none() && !back_off {
             self.desired_yaw = self.edge_heading(target, scale, self.desired_yaw);
         }
         let mut delta = wrap(self.desired_yaw - self.yaw);
@@ -683,6 +749,10 @@ impl Motion {
         let mut step = Point::default();
         if self.turn.is_some() {
             step = (error - dir * PAW_REACH).limited(700. * dt);
+        } else if back_off {
+            // Move the feet backwards while the facing stays on the pointer.
+            let miss = error - dir * PAW_REACH;
+            step = miss * ease(dt, 0.08);
         } else {
             // Tow from outside paw reach, back-step inside it. Teleports
             // accelerate into a short dash instead of snapping across a screen.

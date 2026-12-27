@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
 
 use crate::behavior::{Behavior, Event, Runtime, SleepTiming};
-use crate::motion::{Motion, Point, ease, smooth};
+use crate::motion::{Motion, Point, ease, keep_offset, smooth};
 use crate::pursuit::Pursuit;
 use crate::shake::Shake;
 use crate::{
@@ -104,6 +104,8 @@ pub struct CatWorld {
     motion: Motion,
     pursuit: Pursuit,
     follow: FollowTuning,
+    follow_velocity: Point,
+    follow_offset: Point,
     watch_until: Option<f64>,
     behavior: Option<Runtime>,
     preview: Option<crate::PreviewClip>,
@@ -137,6 +139,8 @@ impl CatWorld {
             motion: Motion::default(),
             pursuit: Pursuit::default(),
             follow: FollowTuning::default(),
+            follow_velocity: Point::default(),
+            follow_offset: Point::default(),
             watch_until: None,
             behavior: None,
             preview: None,
@@ -885,10 +889,65 @@ impl CatWorld {
         }
     }
 
+    /// In direct close follow, a pointer ahead of the cat can still be closer
+    /// along the facing direction than the configured clearance (for example
+    /// after an action pulled the cat in). The target then sits behind the
+    /// cat; back away while keeping the facing instead of turning around.
+    fn needs_back_off(&self, target: Point) -> bool {
+        if self.follow.track_path || !(self.follow.keep_distance > 0.01) {
+            return false;
+        }
+        let scale = self.params.scale();
+        let hotspot = self.motion.hotspot(scale);
+        let facing = hotspot - self.motion.pos;
+        let length = facing.len();
+        if length <= 1e-4 {
+            return false;
+        }
+        let direction = facing * (1. / length);
+        let to_pointer = self.pointer.pos - hotspot;
+        let distance = to_pointer.len();
+        let forward = to_pointer.dot(direction);
+        if distance > 0.5 && (!(forward > 0.) || forward < distance * 0.5) {
+            return false;
+        }
+        let desired = keep_offset(facing, self.follow.keep_distance, self.motion.yaw, scale).len();
+        forward < desired - 0.5 && (target - hotspot).dot(direction) < -0.5
+    }
+
     /// Choose a moving paw target independently of the gaze and click point.
     fn steer(&mut self, dt: f32, velocity: Point, hold: f32) -> (Point, Point) {
         use CatAction::*;
         let scale = self.params.scale();
+        let pointer_speed = velocity.len();
+        if pointer_speed > 0.05 {
+            // Slow, slight movements are where small hand jitter would swing
+            // the long head-clearance leash sideways. Smooth their heading
+            // more; brisk moves keep a short response time.
+            let tau = 0.15 + 0.55 * (1. - smooth(12., 90., pointer_speed));
+            self.follow_velocity =
+                self.follow_velocity + (velocity - self.follow_velocity) * ease(dt, tau);
+        } else {
+            self.follow_velocity =
+                self.follow_velocity + (velocity - self.follow_velocity) * ease(dt, 0.10);
+        }
+        // Direct close follow treats the pointer clearance as the final step
+        // for every action branch, including swipes, drags and gestures: the
+        // target never lands on the pointer just because an action wants it.
+        let follow_away = if !self.follow.track_path && self.follow.keep_distance > 0.01 {
+            let keep = self.follow.keep_distance;
+            let wanted = if self.follow_velocity.len() > 0.3 {
+                keep_offset(self.follow_velocity, keep, self.motion.yaw, scale)
+            } else {
+                let facing = self.motion.hotspot(scale) - self.motion.pos;
+                keep_offset(facing, keep, self.motion.yaw, scale)
+            };
+            self.follow_offset =
+                self.follow_offset + (wanted - self.follow_offset) * ease(dt, 0.22);
+            self.follow_offset
+        } else {
+            Point::default()
+        };
         self.pursuit.update_mood(
             dt,
             matches!(self.action, Sleep | LieDown),
@@ -934,7 +993,7 @@ impl CatWorld {
                 (self.purr_origin, Point::default())
             } else {
                 (
-                    self.motion.steady_target(self.pointer.pos),
+                    self.motion.steady_target(self.pointer.pos) + follow_away,
                     velocity * (1. - hold),
                 )
             }
@@ -946,29 +1005,7 @@ impl CatWorld {
             // Original close-follow feel: steer straight at the live pointer
             // instead of chasing a recorded route with room and energy pacing.
             self.pursuit.reset(self.pointer.pos);
-            let pointer = self.pointer.pos;
-            let keep = self.follow.keep_distance;
-            let guide = if keep > 0.01 {
-                let speed = velocity.len();
-                let away = if speed > 16. {
-                    velocity * (-keep / speed)
-                } else {
-                    // Keep the gap along the cat's facing direction so that
-                    // turning to face the viewer orbits the pointer at the
-                    // configured distance instead of sliding onto it.
-                    let scale = self.params.scale();
-                    let facing = self.motion.hotspot(scale) - self.motion.pos;
-                    let gap = facing.len();
-                    if gap > 0.01 {
-                        facing * (-keep / gap)
-                    } else {
-                        Point::default()
-                    }
-                };
-                self.motion.steady_target(pointer) + away
-            } else {
-                self.motion.steady_target(pointer)
-            };
+            let guide = self.motion.steady_target(self.pointer.pos) + follow_away;
             (guide, velocity)
         } else {
             let personality = self
@@ -983,6 +1020,7 @@ impl CatWorld {
                 velocity.len(),
                 personality,
                 self.follow,
+                self.motion.yaw,
             );
             if self.pursuit.active() {
                 self.idle = 0.;
@@ -1045,16 +1083,17 @@ impl CatWorld {
             || matches!(self.action, Sit | LieDown | Sleep | SpinFall)
             || (self.action == WakeUp && !self.fast_wake);
         let (target, speed) = self.steer(dt, velocity, hold);
+        let back_off = self.needs_back_off(target);
         let focus = if puzzled {
             self.motion.pos
         } else {
             self.target()
         };
-        // During a slow start the wake animation can play, but the eyes
+        // During a slow start the wake animation can play; the eyes
         // should already use the idle tracking pose rather than sleeping.
         let pose = if watching { Idle } else { self.action };
         self.motion
-            .update(dt, &self.params, target, speed, focus, pose);
+            .update(dt, &self.params, target, speed, focus, pose, back_off);
         if !self.action.is_striking()
             && !self.motion.delay_strike(self.target(), scale)
             && let Some(strike) = self.paws.queue.pop_front()
