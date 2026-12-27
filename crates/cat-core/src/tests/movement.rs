@@ -275,3 +275,181 @@ fn slow_skins_at_half_scale_do_not_scramble_their_legs_at_full_sprint() {
     }
     assert!((0.8..1.85).contains(&cycles), "{cycles} strides per second");
 }
+
+#[test]
+fn follow_tuning_defaults_preserve_natural_pursuit_and_clamp_overrides() {
+    let natural = FollowTuning::default();
+    assert!(natural.track_path);
+    assert_eq!(natural.fatigue, 1.);
+    assert_eq!(natural.keep_distance, 32.);
+    assert_eq!(natural.give_way_scale, 1.);
+    let mut world = ready();
+    assert_eq!(world.follow(), natural);
+    world.set_follow(FollowTuning {
+        track_path: false,
+        fatigue: 5.,
+        keep_distance: -3.,
+        give_way_scale: 9.,
+    });
+    assert_eq!(
+        world.follow(),
+        FollowTuning {
+            track_path: false,
+            fatigue: 1.,
+            keep_distance: 0.,
+            give_way_scale: 3.,
+        }
+    );
+    world.switch_screen(2000., 1600., 300., 300.);
+    assert!(!world.follow().track_path);
+}
+
+#[test]
+fn close_follow_tracks_a_moving_pointer_more_closely_than_default() {
+    fn gap_after_sweep(follow: FollowTuning, run: f32) -> f32 {
+        let mut world = ready();
+        world.set_movement(MovementProfile {
+            run,
+            ..MovementProfile::default()
+        });
+        world.set_follow(follow);
+        for i in 0..120 {
+            cursor(&mut world, 300. + 700. * i as f32 / 60., 300.);
+            world.step(DT);
+        }
+        let s = world.snapshot();
+        (s.cat_pos.0 - s.cursor_pos.0).hypot(s.cat_pos.1 - s.cursor_pos.1)
+    }
+    let natural = gap_after_sweep(FollowTuning::default(), 650.);
+    let close = gap_after_sweep(
+        FollowTuning {
+            track_path: false,
+            fatigue: 0.,
+            keep_distance: 0.,
+            give_way_scale: 0.,
+        },
+        9000.,
+    );
+    assert!(
+        close < natural * 0.5 && close < 140.,
+        "close {close} vs natural {natural}"
+    );
+}
+
+#[test]
+fn disabling_give_way_scale_lets_the_cat_rest_at_the_pointer() {
+    let mut world = ready();
+    world.set_movement(MovementProfile {
+        run: 9000.,
+        ..MovementProfile::default()
+    });
+    world.set_follow(FollowTuning {
+        track_path: false,
+        fatigue: 0.,
+        keep_distance: 0.,
+        give_way_scale: 0.,
+    });
+    let mut slept = false;
+    for _ in 0..(60 * 14) {
+        world.step(DT);
+        if world.snapshot().action == CatAction::Sleep {
+            slept = true;
+            break;
+        }
+    }
+    assert!(slept, "{:?}", world.snapshot());
+    let s = world.snapshot();
+    assert!(s.retreat_progress.is_none());
+    assert!((s.cat_pos.0 - s.cursor_pos.0).abs() < 100., "{s:?}");
+}
+
+#[test]
+fn close_follow_respects_keep_distance_while_moving_and_after_stopping() {
+    fn settled_gap(keep: f32) -> f32 {
+        let mut world = ready();
+        world.set_movement(MovementProfile {
+            run: 9000.,
+            ..MovementProfile::default()
+        });
+        world.set_follow(FollowTuning {
+            track_path: false,
+            fatigue: 0.,
+            keep_distance: keep,
+            give_way_scale: 0.,
+        });
+        for i in 0..60 {
+            cursor(&mut world, 300. + 500. * i as f32 / 60., 300.);
+            world.step(DT);
+        }
+        for _ in 0..120 {
+            world.step(DT);
+        }
+        let s = world.snapshot();
+        let (x, y) = hotspot(&s, world.params.scale());
+        (x - s.cursor_pos.0).hypot(y - s.cursor_pos.1)
+    }
+    let tight = settled_gap(0.);
+    let loose = settled_gap(80.);
+    assert!(tight < 25., "tight {tight}");
+    assert!(
+        (loose - 80.).abs() < 25.,
+        "loose {loose} should settle about 80 px behind the pointer"
+    );
+}
+
+#[test]
+fn resting_cat_turns_to_face_the_viewer_and_keeps_its_distance() {
+    fn rest(give_way_scale: f32, keep: f32) -> (f32, f32, f32) {
+        let mut world = ready();
+        world.set_movement(MovementProfile {
+            run: 8000.,
+            ..MovementProfile::default()
+        });
+        world.set_follow(FollowTuning {
+            track_path: false,
+            fatigue: 0.,
+            keep_distance: keep,
+            give_way_scale,
+        });
+        for i in 0..60 {
+            cursor(&mut world, 300. + 500. * i as f32 / 60., 300.);
+            world.step(DT);
+        }
+        let mut min_gap = f32::INFINITY;
+        let mut max_gap = 0.0f32;
+        for i in 0..240 {
+            world.step(DT);
+            if i < 15 {
+                continue; // let the approach settle before measuring the rest pose
+            }
+            let s = world.snapshot();
+            let (hx, hy) = hotspot(&s, 1.);
+            let gap = (hx - s.cursor_pos.0).hypot(hy - s.cursor_pos.1);
+            min_gap = min_gap.min(gap);
+            max_gap = max_gap.max(gap);
+        }
+        let s = world.snapshot();
+        (s.yaw, min_gap, max_gap)
+    }
+    let (viewer, _, max_gap) = rest(0., 10.);
+    let delta = (viewer - 3. * std::f32::consts::FRAC_PI_4).rem_euclid(std::f32::consts::TAU);
+    assert!(
+        delta.min(std::f32::consts::TAU - delta) < 0.2,
+        "viewer yaw {viewer}"
+    );
+    assert!(
+        (max_gap - 10.).abs() < 1.5,
+        "keep_distance must hold while turning to face the viewer: max gap {max_gap}"
+    );
+    let (retreat, _, _) = rest(1., 10.);
+    let delta = (retreat - 3. * std::f32::consts::FRAC_PI_4).rem_euclid(std::f32::consts::TAU);
+    assert!(
+        delta.min(std::f32::consts::TAU - delta) >= 0.2,
+        "positive give_way_scale keeps the step-aside pose instead of turning to the viewer: {retreat}"
+    );
+    let (_, _, far_gap) = rest(0., 80.);
+    assert!(
+        (far_gap - 80.).abs() < 2.,
+        "larger keep_distance stays stable: max gap {far_gap}"
+    );
+}

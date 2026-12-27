@@ -97,6 +97,7 @@ struct Retreat {
     from: Point,
     heading: f32,
     side: f32,
+    give_way_scale: f32,
     bounds: Option<Point>,
     elapsed: f32,
     progress: f32,
@@ -130,9 +131,14 @@ impl Retreat {
 
     fn destination(&self, scale: f32) -> Point {
         let size = scale / MODEL_SCALE;
+        let off = self.give_way_scale.max(0.);
         // Reserve a tooltip-sized strip, plus the projected face. Rendering
         // enforces the exact visible outline against the OS work area.
-        let mut point = self.cursor + Point(self.side * (76. + 62. * size), -10. - 16. * size);
+        let mut point = self.cursor
+            + Point(
+                self.side * (76. + 62. * size) * off,
+                (-10. - 16. * size) * off,
+            );
         if let Some(bounds) = self.bounds {
             let margin = (26. * size).min(bounds.1 * 0.5);
             point.1 = point.1.clamp(margin, bounds.1 - margin);
@@ -212,6 +218,11 @@ impl Motion {
         (Point::heading(self.yaw) * PAW_REACH).screen(scale)
     }
 
+    /// Current paw target on screen, used to keep a stop-out gap in direct follow.
+    pub fn hotspot(&self, scale: f32) -> Point {
+        self.pos + self.reach(scale)
+    }
+
     pub fn miss(&self, target: Point, scale: f32) -> f32 {
         (target - self.pos - self.reach(scale)).len()
     }
@@ -274,6 +285,26 @@ impl Motion {
 
     pub fn settled(&self) -> bool {
         self.turn.is_none() && self.dash_speed.is_none() && self.gait == CatAction::Idle
+    }
+
+    /// Turn in place to a viewer-facing diagonal once the cat is resting.
+    pub fn turn_to_viewer(&mut self, target: Point, scale: f32) {
+        let facing = self.yaw - FRAC_PI_2;
+        let preferred = if (0.5..1.35).contains(&facing) {
+            self.yaw
+        } else {
+            let left = FRAC_PI_2 + 7. * PI / 20.;
+            let front = 3. * FRAC_PI_4;
+            if wrap(left - self.yaw).abs() < wrap(front - self.yaw).abs() {
+                left
+            } else {
+                front
+            }
+        };
+        let best = self.edge_heading(target, scale, preferred);
+        if wrap(best - self.yaw).abs() > 0.25 {
+            self.turn = Some((best, 95. / PAW_REACH));
+        }
     }
 
     /// As reversals build up, stop chasing each end of the gesture.
@@ -351,8 +382,9 @@ impl Motion {
         Some(self.aim)
     }
 
-    pub fn step_aside(&mut self, cursor: Point, scale: f32, max_speed: f32) {
-        let space = 56. + 125. * scale / MODEL_SCALE;
+    pub fn step_aside(&mut self, cursor: Point, scale: f32, max_speed: f32, give_way_scale: f32) {
+        let give_way_scale = give_way_scale.clamp(0., 3.);
+        let space = (56. + 125. * scale / MODEL_SCALE) * give_way_scale;
         let mut side = if self.pos.0 < cursor.0 { -1. } else { 1. };
         if let Some(bounds) = self.bounds {
             let left = cursor.0;
@@ -366,6 +398,7 @@ impl Motion {
             from: self.pos,
             heading: self.yaw,
             side,
+            give_way_scale,
             bounds: self.bounds,
             elapsed: 0.,
             progress: 0.,

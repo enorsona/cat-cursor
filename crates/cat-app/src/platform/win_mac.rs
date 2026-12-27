@@ -50,6 +50,9 @@ struct WinMacApp {
     retry_displays_after: Option<Instant>,
     scale_factor: f32,
     last_tick: Instant,
+    frame_fps: u32,
+    pointer_activity: Instant,
+    last_cursor_pos: Option<(f32, f32)>,
 
     #[cfg(target_os = "macos")]
     _mac_monitor: Option<macos_native::GlobalMouseMonitor>,
@@ -62,6 +65,7 @@ impl WinMacApp {
         world.show_cat = config.display.show_cat;
         world.dot_mode = config.resolved_dot_mode();
         let dot_style = config.to_dot_style();
+        let frame_fps = config.display.fps_limit.clamp(15, 240);
         Self {
             config,
             config_path,
@@ -81,14 +85,22 @@ impl WinMacApp {
             retry_displays_after: None,
             scale_factor: 1.0,
             last_tick: Instant::now(),
+            frame_fps,
+            pointer_activity: Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+            last_cursor_pos: None,
             #[cfg(target_os = "macos")]
             _mac_monitor: None,
         }
     }
 
     fn load_skin(&mut self) -> SkinSource {
-        self.config
-            .load_skin(&mut self.world, self.config_path.as_deref())
+        let source = self
+            .config
+            .load_skin(&mut self.world, self.config_path.as_deref());
+        self.config.apply_follow(&mut self.world);
+        source
     }
 
     fn create_overlay(
@@ -133,6 +145,10 @@ impl WinMacApp {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.reload_skin(skin);
         }
+        self.frame_fps = self
+            .config
+            .display
+            .target_fps(&self.world.snapshot(), false);
         if let Some(tray) = self.tray.as_mut() {
             tray.set_visible(self.world.show_cat);
             tray.set_active_coat(self.world.coat);
@@ -505,6 +521,7 @@ impl ApplicationHandler for WinMacApp {
                         TrayCommand::SetCoat(coat) => {
                             let skin =
                                 activate_skin(&mut self.world, coat, SkinSource::ProceduralVector);
+                            self.config.apply_follow(&mut self.world);
                             if let Some(renderer) = self.renderer.as_mut() {
                                 renderer.reload_skin(skin);
                             }
@@ -535,6 +552,18 @@ impl ApplicationHandler for WinMacApp {
                 self.world.step(dt);
 
                 let snap = self.world.snapshot();
+                if snap.has_cursor {
+                    if self.last_cursor_pos != Some(snap.cursor_pos) {
+                        if self.last_cursor_pos.is_some() {
+                            self.pointer_activity = Instant::now();
+                        }
+                        self.last_cursor_pos = Some(snap.cursor_pos);
+                    }
+                } else {
+                    self.last_cursor_pos = None;
+                }
+                let pointer_active = self.pointer_activity.elapsed() < Duration::from_millis(500);
+                self.frame_fps = self.config.display.target_fps(&snap, pointer_active);
                 if let Some(renderer) = self.renderer.as_mut() {
                     match renderer.render(&snap, &self.dot_style, self.world.params.cat_scale) {
                         Ok(()) => {}
@@ -557,7 +586,7 @@ impl ApplicationHandler for WinMacApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let fps = self.config.display.fps_limit.clamp(15, 240) as f64;
+        let fps = self.frame_fps.clamp(15, 240) as f64;
         let interval = Duration::from_secs_f64(1.0 / fps);
         let mut next = self.last_tick + interval;
         let now = Instant::now();

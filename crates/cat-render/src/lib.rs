@@ -325,12 +325,10 @@ fn transparent_device(
                 None,
             ))
         };
-        let created = request(
-            wgpu::Limits::downlevel_defaults().using_resolution(limits.clone()),
-        )
-        .or_else(|_| {
-            request(wgpu::Limits::downlevel_webgl2_defaults().using_resolution(limits))
-        });
+        let created = request(wgpu::Limits::downlevel_defaults().using_resolution(limits.clone()))
+            .or_else(|_| {
+                request(wgpu::Limits::downlevel_webgl2_defaults().using_resolution(limits))
+            });
         match created {
             Ok((device, queue)) => {
                 let config = wgpu::SurfaceConfiguration {
@@ -551,24 +549,23 @@ impl<'window> CatRenderer<'window> {
             format,
             load_skin(),
         );
-        let gpu_rig = if matches!(skin, RenderSkin::Builtin)
-            && std::env::var_os("CAT_RIG_CPU").is_none()
-        {
-            let target = sprite_texture.create_view(&wgpu::TextureViewDescriptor::default());
-            match GpuCatRig::new(&device, target) {
-                Ok(rig) => Some(rig),
-                Err(err) => {
-                    warn!(%err, "{}", tr!(
-                        "GPU 矢量渲染不可用，回退到 CPU 光栅化",
-                        "GPU ベクター描画を使用できないため、CPU ラスタライズに戻します",
-                        "GPU vector rendering unavailable, falling back to CPU rasterization"
-                    ));
-                    None
+        let gpu_rig =
+            if matches!(skin, RenderSkin::Builtin) && std::env::var_os("CAT_RIG_CPU").is_none() {
+                let target = sprite_texture.create_view(&wgpu::TextureViewDescriptor::default());
+                match GpuCatRig::new(&device, target) {
+                    Ok(rig) => Some(rig),
+                    Err(err) => {
+                        warn!(%err, "{}", tr!(
+                            "GPU 矢量渲染不可用，回退到 CPU 光栅化",
+                            "GPU ベクター描画を使用できないため、CPU ラスタライズに戻します",
+                            "GPU vector rendering unavailable, falling back to CPU rasterization"
+                        ));
+                        None
+                    }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cat-cursor-pipeline-layout"),
@@ -721,26 +718,25 @@ impl<'window> CatRenderer<'window> {
         );
         self.sprite_texture = tex;
         self.sprite_bind_group = bg;
-        self.gpu_rig = if matches!(skin, RenderSkin::Builtin)
-            && std::env::var_os("CAT_RIG_CPU").is_none()
-        {
-            let target = self
-                .sprite_texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            match GpuCatRig::new(&self.device, target) {
-                Ok(rig) => Some(rig),
-                Err(err) => {
-                    warn!(%err, "{}", tr!(
-                        "GPU 矢量渲染不可用，回退到 CPU 光栅化",
-                        "GPU ベクター描画を使用できないため、CPU ラスタライズに戻します",
-                        "GPU vector rendering unavailable, falling back to CPU rasterization"
-                    ));
-                    None
+        self.gpu_rig =
+            if matches!(skin, RenderSkin::Builtin) && std::env::var_os("CAT_RIG_CPU").is_none() {
+                let target = self
+                    .sprite_texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                match GpuCatRig::new(&self.device, target) {
+                    Ok(rig) => Some(rig),
+                    Err(err) => {
+                        warn!(%err, "{}", tr!(
+                            "GPU 矢量渲染不可用，回退到 CPU 光栅化",
+                            "GPU ベクター描画を使用できないため、CPU ラスタライズに戻します",
+                            "GPU vector rendering unavailable, falling back to CPU rasterization"
+                        ));
+                        None
+                    }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         self.reset_motion();
         self.skin = skin;
     }

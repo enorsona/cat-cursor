@@ -655,6 +655,7 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
     world.show_cat = config.display.show_cat;
     world.dot_mode = config.resolved_dot_mode();
     let skin = config.load_skin(&mut world, config_path.as_deref());
+    config.apply_follow(&mut world);
     let phys_w = app.width.saturating_mul(app.scale_factor as u32).max(1);
     let phys_h = app.height.saturating_mul(app.scale_factor as u32).max(1);
     let mut renderer = CatRenderer::new(
@@ -698,6 +699,10 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
         TrayController::try_new(world.coat, world.dot_mode, world.params.cat_scale, &config);
     let mut last_tick = Instant::now();
     let mut last_size = (phys_w, phys_h, app.scale_factor);
+    let mut last_cursor: Option<(f32, f32)> = None;
+    let mut pointer_activity = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
 
     info!(
         "{}",
@@ -779,6 +784,7 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                         coat,
                         SkinSource::ProceduralVector,
                     ));
+                    config.apply_follow(&mut world);
                     tray.use_temporary_coat(&mut config, coat);
                     info!(
                         coat = coat.id(),
@@ -800,6 +806,7 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
                     world.dot_mode = config.resolved_dot_mode();
                     dot_style = config.to_dot_style();
                     renderer.reload_skin(config.load_skin(&mut world, config_path.as_deref()));
+                    config.apply_follow(&mut world);
                     tray.set_visible(world.show_cat);
                     tray.set_active_coat(world.coat);
                     tray.set_active_dot_mode(world.dot_mode);
@@ -827,6 +834,17 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
         world.step(dt);
 
         let snap = world.snapshot();
+        if snap.has_cursor {
+            if last_cursor != Some(snap.cursor_pos) {
+                if last_cursor.is_some() {
+                    pointer_activity = Instant::now();
+                }
+                last_cursor = Some(snap.cursor_pos);
+            }
+        } else {
+            last_cursor = None;
+        }
+        let pointer_active = pointer_activity.elapsed() < Duration::from_millis(500);
         match renderer.render(&snap, &dot_style, config.cat.scale) {
             Ok(()) => {}
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -842,8 +860,8 @@ pub fn run(mut config: AppConfig, mut config_path: Option<PathBuf>) -> Result<()
             }
         }
 
-        let target_frame =
-            Duration::from_secs_f64(1.0 / config.display.fps_limit.clamp(15, 240) as f64);
+        let fps = config.display.target_fps(&snap, pointer_active);
+        let target_frame = Duration::from_secs_f64(1.0 / fps as f64);
         if let Some(remain) = target_frame.checked_sub(frame_start.elapsed()) {
             std::thread::sleep(remain);
         }

@@ -5,7 +5,7 @@
 //! front/back layers). The per-pixel depth/edge field, floor shadows, contour
 //! smoothing, paper outline, fur colouring and the final layer composite all
 //! run on the GPU into the renderer's sprite texture.
-use super::surface::{fur_gpu, BallGpu, ShadowGpu};
+use super::surface::{BallGpu, ShadowGpu, fur_gpu};
 use super::*;
 use cat_core::CatCoat;
 use tiny_skia::{Color, Pixmap};
@@ -138,10 +138,7 @@ fn upload_region(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], rect
 }
 
 impl GpuCatRig {
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        target: wgpu::TextureView,
-    ) -> Result<Self, String> {
+    pub(crate) fn new(device: &wgpu::Device, target: wgpu::TextureView) -> Result<Self, String> {
         let limits = device.limits();
         let field_bytes = RIG_TEX_SIZE as u64 * RIG_TEX_SIZE as u64 * 32;
         if limits.max_storage_buffers_per_shader_stage < 4
@@ -631,11 +628,13 @@ mod tests {
     #[test]
     fn gpu_surface_matches_cpu_reference() {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-        })) else {
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            }))
+        else {
             return;
         };
         let Ok((device, queue)) = pollster::block_on(adapter.request_device(
@@ -714,7 +713,10 @@ mod tests {
             }
             let mean = sum as f32 / (RIG_TEX_SIZE * RIG_TEX_SIZE * 4) as f32;
             assert!(opaque > 1000, "{coat:?}: too few pixels ({opaque})");
-            assert!(mean < 1.0, "{coat:?}: mean premultiplied diff {mean} (max {max})");
+            assert!(
+                mean < 1.0,
+                "{coat:?}: mean premultiplied diff {mean} (max {max})"
+            );
             assert!(
                 over * 200 < (RIG_TEX_SIZE * RIG_TEX_SIZE) as usize,
                 "{coat:?}: {over} pixels differ by more than 12 (max {max})"
@@ -725,11 +727,13 @@ mod tests {
     #[test]
     fn gpu_clears_previously_painted_effect_pixels() {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-        })) else {
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            }))
+        else {
             return;
         };
         let Ok((device, queue)) = pollster::block_on(adapter.request_device(

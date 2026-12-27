@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use crate::skins::{self, Skin};
 use cat_core::i18n::{Language, set_locale};
-use cat_core::{CatCoat, CatWorld, DotMode, PhysicsParams, tr};
+use cat_core::{
+    CatAction, CatCoat, CatWorld, DotMode, FollowTuning, MovementMode, PhysicsParams, RenderState,
+    tr,
+};
 use cat_render::{DotStyle, SkinAtlas, SkinSource};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -36,6 +39,47 @@ pub struct DisplayConfig {
     pub show_dot: Option<bool>,
     #[serde(default = "default_fps")]
     pub fps_limit: u32,
+    /// 按动作状态自动降帧：移动/动作使用 fps_limit，待机使用 idle_fps，睡眠使用 sleep_fps
+    #[serde(default = "default_true")]
+    pub dynamic_fps: bool,
+    #[serde(default = "default_idle_fps")]
+    pub idle_fps: u32,
+    #[serde(default = "default_sleep_fps")]
+    pub sleep_fps: u32,
+}
+
+impl DisplayConfig {
+    /// 根据当前渲染状态选择帧率上限。`pointer_active` 表示指针最近仍在移动。
+    pub fn target_fps(&self, state: &RenderState, pointer_active: bool) -> u32 {
+        let max = self.fps_limit.clamp(15, 240);
+        if !self.dynamic_fps {
+            return max;
+        }
+        let idle = self.idle_fps.clamp(10, max);
+        let sleep = self.sleep_fps.clamp(10, max).min(idle);
+        if !state.has_cursor || (!state.show_cat && !state.show_dot) {
+            return sleep;
+        }
+        if !state.show_cat {
+            return if pointer_active { max } else { idle };
+        }
+        let busy = pointer_active
+            || state.movement_mode != MovementMode::Idle
+            || state.cat_vel.0.hypot(state.cat_vel.1) > 1.0
+            || state.retreat_progress.is_some()
+            || state.ripples.iter().any(Option::is_some)
+            || !matches!(
+                state.action,
+                CatAction::Idle | CatAction::Sit | CatAction::Sleep
+            );
+        if busy {
+            max
+        } else if state.action == CatAction::Sleep {
+            sleep
+        } else {
+            idle
+        }
+    }
 }
 
 impl Default for DisplayConfig {
@@ -45,6 +89,9 @@ impl Default for DisplayConfig {
             show_cat: true,
             show_dot: None,
             fps_limit: 60,
+            dynamic_fps: true,
+            idle_fps: 30,
+            sleep_fps: 15,
         }
     }
 }
@@ -85,6 +132,7 @@ pub struct CatSectionConfig {
     pub spring_damping: f32,
     pub sit_after_secs: f32,
     pub idle_sleep_secs: f32,
+    pub follow: FollowConfig,
 }
 
 impl Default for CatSectionConfig {
@@ -98,7 +146,70 @@ impl Default for CatSectionConfig {
             spring_damping: params.spring_damping,
             sit_after_secs: params.sit_after_secs,
             idle_sleep_secs: params.idle_sleep_secs,
+            follow: FollowConfig::default(),
         }
+    }
+}
+
+/// 跟随手感配置。默认值保持原有自然跟随；调高 `speed` 并关闭
+/// `fatigue`/`keep_distance`/`give_way_scale` 即可回到旧版紧随鼠标的手感，
+/// 关闭 `give_way_scale` 同时恢复静止后转向面对镜头。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FollowConfig {
+    /// 覆盖最大跟随速度（逻辑像素/秒）；0 = 使用皮肤默认值
+    pub speed: f32,
+    /// 是否沿光标轨迹追随；false = 直接追向当前光标位置
+    pub track_path: bool,
+    /// 疲劳强度 0..1；0 = 不会疲劳
+    pub fatigue: f32,
+    /// 与光标保持的距离（逻辑像素）；0 = 紧贴
+    pub keep_distance: f32,
+    /// 让开距离倍率：相对默认退避距离的倍数（1.0 = 默认，0 = 不让开并恢复静止后转向面对镜头，上限 3.0）
+    pub give_way_scale: f32,
+}
+
+impl Default for FollowConfig {
+    fn default() -> Self {
+        let base = FollowTuning::default();
+        Self {
+            speed: 0.0,
+            track_path: base.track_path,
+            fatigue: base.fatigue,
+            keep_distance: base.keep_distance,
+            give_way_scale: base.give_way_scale,
+        }
+    }
+}
+
+impl FollowConfig {
+    /// 解析出核心跟随参数以及可选的最大速度覆盖。
+    pub fn resolve(&self) -> (FollowTuning, Option<f32>) {
+        let give_way_scale = if self.give_way_scale.is_finite() {
+            self.give_way_scale.clamp(0.0, 3.0)
+        } else {
+            1.0
+        };
+        let tuning = FollowTuning {
+            track_path: self.track_path,
+            fatigue: if self.fatigue.is_finite() {
+                self.fatigue.clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+            keep_distance: if self.keep_distance.is_finite() {
+                self.keep_distance.clamp(0.0, 400.0)
+            } else {
+                32.0
+            },
+            give_way_scale,
+        };
+        let speed = if self.speed.is_finite() && self.speed > 0.0 {
+            Some(self.speed.clamp(1.0, 9000.0))
+        } else {
+            None
+        };
+        (tuning, speed)
     }
 }
 
@@ -133,6 +244,12 @@ const fn default_true() -> bool {
 }
 const fn default_fps() -> u32 {
     60
+}
+const fn default_idle_fps() -> u32 {
+    30
+}
+const fn default_sleep_fps() -> u32 {
+    15
 }
 const fn default_dot_radius() -> f32 {
     4.0
@@ -342,6 +459,17 @@ impl AppConfig {
             idle_sleep_secs: self.cat.idle_sleep_secs.max(1.0),
             ..PhysicsParams::default()
         }
+    }
+
+    /// 在加载/切换皮肤之后应用跟随配置（可能覆盖皮肤的最大速度）。
+    pub fn apply_follow(&self, world: &mut CatWorld) {
+        let (tuning, speed) = self.cat.follow.resolve();
+        if let Some(run) = speed {
+            let mut movement = world.movement();
+            movement.run = run.clamp(movement.brisk, 9000.0);
+            world.set_movement(movement);
+        }
+        world.set_follow(tuning);
     }
 
     pub fn to_dot_style(&self) -> DotStyle {
@@ -1001,6 +1129,10 @@ mod tests {
         let raw = include_str!("../../../config.example.toml");
         let parsed: AppConfig = toml::from_str(raw).expect("config.example.toml should parse");
         assert!(parsed.display.show_cat);
+        assert!(parsed.display.dynamic_fps);
+        assert_eq!(parsed.display.idle_fps, 30);
+        assert_eq!(parsed.display.sleep_fps, 15);
+        assert_eq!(parsed.cat.follow.resolve(), (FollowTuning::default(), None));
         assert_eq!(parsed.resolved_dot_mode(), DotMode::Off);
         assert_eq!(parsed.resolved_coat(), CatCoat::MaineCoon);
         assert_eq!(parsed.to_physics_params(), PhysicsParams::default());
@@ -1050,5 +1182,98 @@ mod tests {
                 ..PhysicsParams::default()
             }
         );
+    }
+
+    #[test]
+    fn follow_overrides_can_restore_old_close_feel_without_a_mode_switch() {
+        let legacy: AppConfig = toml::from_str(
+            "[cat.follow]\nspeed = 9000\ntrack_path = false\nfatigue = 0\nkeep_distance = 0\ngive_way_scale = 0\n",
+        )
+        .unwrap();
+        let (tuning, speed) = legacy.cat.follow.resolve();
+        assert_eq!(
+            tuning,
+            FollowTuning {
+                track_path: false,
+                fatigue: 0.,
+                keep_distance: 0.,
+                give_way_scale: 0.,
+            }
+        );
+        assert_eq!(speed, Some(9000.));
+        let mut world = CatWorld::new(legacy.to_physics_params());
+        activate_skin(&mut world, CatCoat::MaineCoon, SkinSource::ProceduralVector);
+        legacy.apply_follow(&mut world);
+        assert_eq!(world.follow(), tuning);
+        assert_eq!(world.movement().run, 9000.);
+
+        let natural: AppConfig = toml::from_str("[cat.follow]\nspeed = 0\n").unwrap();
+        assert_eq!(
+            natural.cat.follow.resolve(),
+            (FollowTuning::default(), None)
+        );
+
+        let tuned: AppConfig = toml::from_str(
+            "[cat.follow]\nspeed = 2400\ntrack_path = true\nfatigue = 0.25\nkeep_distance = 10\ngive_way_scale = 0.5\n",
+        )
+        .unwrap();
+        assert_eq!(
+            tuned.cat.follow.resolve(),
+            (
+                FollowTuning {
+                    track_path: true,
+                    fatigue: 0.25,
+                    keep_distance: 10.,
+                    give_way_scale: 0.5,
+                },
+                Some(2400.)
+            )
+        );
+    }
+
+    #[test]
+    fn dynamic_fps_uses_idle_and_sleep_levels_and_pointer_activity() {
+        use cat_core::GlobalInput;
+        let display = DisplayConfig {
+            fps_limit: 60,
+            dynamic_fps: true,
+            idle_fps: 30,
+            sleep_fps: 15,
+            ..Default::default()
+        };
+        let mut world = CatWorld::new(PhysicsParams::default());
+        assert_eq!(display.target_fps(&world.snapshot(), false), 15);
+        world.push_input(GlobalInput::PointerMove { x: 300., y: 300. });
+        world.step(1. / 60.);
+        let active = world.snapshot();
+        assert_eq!(display.target_fps(&active, true), 60);
+        let mut saw_idle = false;
+        let mut saw_sleep = false;
+        for _ in 0..(60 * 16) {
+            world.step(1. / 60.);
+            let s = world.snapshot();
+            if s.action == CatAction::Sleep && display.target_fps(&s, false) == 15 {
+                saw_sleep = true;
+            }
+            if matches!(s.action, CatAction::Idle | CatAction::Sit)
+                && s.movement_mode == MovementMode::Idle
+                && s.cat_vel.0.hypot(s.cat_vel.1) <= 1.
+                && s.retreat_progress.is_none()
+                && display.target_fps(&s, false) == 30
+            {
+                saw_idle = true;
+            }
+        }
+        assert!(
+            saw_idle && saw_sleep,
+            "saw_idle={saw_idle} saw_sleep={saw_sleep}"
+        );
+        let asleep = world.snapshot();
+        assert_eq!(display.target_fps(&asleep, true), 60);
+        let fixed = DisplayConfig {
+            dynamic_fps: false,
+            ..display.clone()
+        };
+        assert_eq!(fixed.target_fps(&asleep, false), 60);
     }
 }

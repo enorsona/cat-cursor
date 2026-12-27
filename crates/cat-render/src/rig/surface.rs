@@ -130,8 +130,8 @@ impl Surface {
                 (ix as f32 - ball.c[0]) / PIXELS,
                 (iy as f32 - ball.c[1]) / PIXELS,
             );
-            let grad = vec2(ball.inv0[0], ball.inv0[1]) * d.x
-                + vec2(ball.inv1[0], ball.inv1[1]) * d.y;
+            let grad =
+                vec2(ball.inv0[0], ball.inv0[1]) * d.x + vec2(ball.inv1[0], ball.inv1[1]) * d.y;
             let norm = grad.dot(d);
             let e = if norm < 1e-5 {
                 ball.far_edge

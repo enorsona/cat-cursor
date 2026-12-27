@@ -13,7 +13,7 @@ pub mod state;
 pub use behavior::{Behavior, Reaction};
 pub use controller::CatWorld;
 pub use input::{GlobalInput, MouseButton};
-pub use movement::{MovementMode, MovementProfile};
+pub use movement::{FollowTuning, MovementMode, MovementProfile};
 pub use sprite::{AnimationSpec, FrameUv, SpriteSheetMeta};
 pub use state::{CatAction, CatCoat, Direction8, DotMode};
 

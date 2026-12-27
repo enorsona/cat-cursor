@@ -6,7 +6,12 @@
 # "zh-CN" 简体中文 · "ja" 日本語 · "en" English
 language = "auto"
 show_cat = true
+# 移动、交互和动画播放时使用的最高帧率
 fps_limit = 60
+# 动态帧率：待机/坐卧时降到 idle_fps，睡觉或隐藏时降到 sleep_fps
+dynamic_fps = true
+idle_fps = 30
+sleep_fps = 15
 
 [dot]
 # 定位圆点模式：
@@ -35,6 +40,26 @@ spring_damping = 20.5
 # 光标停稳、猫咪追到附近后开始计时。先探脚和慢退，站稳后才会坐下。以下是最早坐下和趴下的时间
 sit_after_secs = 1.0
 idle_sleep_secs = 2.2
+
+[cat.follow]
+# 跟随手感参数，直接在原有跟随机制上调整；缺省值为自然跟随。
+# 最大跟随速度（逻辑像素/秒）；0 = 使用皮肤默认值
+# speed = 0.0
+# 是否沿光标轨迹追随；false = 直接追向当前光标位置
+# track_path = true
+# 疲劳强度 0..1（0 = 不会疲劳）
+# fatigue = 1.0
+# 与光标保持的基础距离（逻辑像素，0 = 紧贴）
+# keep_distance = 32.0
+# 让开距离倍率：相对默认退避距离的倍数（1.0 = 默认，0 = 不让开并恢复静止后转向面对镜头，上限 3.0）
+# give_way_scale = 1.0
+#
+# 旧版紧随鼠标手感（保留转向与位置弹簧的惯性），取消下方注释即可：
+# speed = 9000.0
+# track_path = false
+# fatigue = 0.0
+# keep_distance = 0.0
+# give_way_scale = 0.0
 
 [skin]
 # 托盘切换时写入已安装皮肤 ID（如 galleon-cel）或内置预设（如 builtin:black）。

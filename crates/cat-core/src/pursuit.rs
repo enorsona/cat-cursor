@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use crate::behavior::Personality;
 use crate::motion::{Point, ease, smooth};
-use crate::{MovementProfile, PhysicsParams};
+use crate::{FollowTuning, MovementProfile, PhysicsParams};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Pursuit {
@@ -83,7 +83,7 @@ impl Pursuit {
         self.speed > 0.
     }
 
-    pub fn update_mood(&mut self, dt: f32, asleep: bool, playing: bool) {
+    pub fn update_mood(&mut self, dt: f32, asleep: bool, playing: bool, fatigue_rate: f32) {
         let (goal, tau) = if asleep {
             (0.03, 1.4)
         } else if playing {
@@ -92,7 +92,7 @@ impl Pursuit {
             (0.28, 4.)
         };
         self.interest += (goal - self.interest) * ease(dt, tau);
-        let effort = smooth(200., 650., self.speed);
+        let effort = smooth(200., 650., self.speed) * fatigue_rate.clamp(0., 1.);
         self.fatigue +=
             (effort - self.fatigue) * ease(dt, if effort > self.fatigue { 8. } else { 3. });
     }
@@ -143,6 +143,7 @@ impl Pursuit {
         movement: MovementProfile,
         pointer_speed: f32,
         personality: Personality,
+        tuning: FollowTuning,
     ) -> (Point, Point) {
         let before = self.at;
         let drive = self.energy(personality);
@@ -165,7 +166,8 @@ impl Pursuit {
             }
         }
         let distance = (0.8 * self.remaining + 0.2 * gap) / size;
-        let room = (32. - 18. * drive) * smooth(0., 75., pointer_speed);
+        let keep = tuning.keep_distance.max(0.);
+        let room = (keep - 18. * drive).clamp(0., keep) * smooth(0., 75., pointer_speed);
         let d = (distance - room).max(0.);
         let pace = d * (1.14 + 1.74 * drive) + (34. + 64. * drive) * smooth(0., 16., d);
         let desired =

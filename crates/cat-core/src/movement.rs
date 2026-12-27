@@ -53,6 +53,35 @@ impl MovementProfile {
     }
 }
 
+/// User-tunable pursuit behaviour. The defaults reproduce the natural
+/// trailing follow; setting `track_path = false` with `give_way_scale = 0` and a
+/// high `run` speed restores the original close-follow feel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FollowTuning {
+    /// Follow the recorded pointer path with room/energy pacing. `false`
+    /// steers straight at the live pointer.
+    pub track_path: bool,
+    /// 0 = never tires; 1 = default fatigue build-up.
+    pub fatigue: f32,
+    /// Base distance (logical pixels) kept behind a moving pointer.
+    pub keep_distance: f32,
+    /// Multiplier for the distance stepped aside when the pointer is near.
+    /// `0` disables the retreat completely and restores the original idle
+    /// turn toward the viewer.
+    pub give_way_scale: f32,
+}
+
+impl Default for FollowTuning {
+    fn default() -> Self {
+        Self {
+            track_path: true,
+            fatigue: 1.0,
+            keep_distance: 32.0,
+            give_way_scale: 1.0,
+        }
+    }
+}
+
 /// Speed band of the actual body center, independent of an overlaid gesture.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum MovementMode {
